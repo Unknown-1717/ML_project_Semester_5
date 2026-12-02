@@ -1,0 +1,2268 @@
+import cv2
+import mediapipe as mp
+import numpy as np
+import math
+import xlsxwriter
+import os
+import time
+import csv
+import pandas as pd
+try:
+    from sklearn.ensemble import RandomForestClassifier
+except ImportError:
+    RandomForestClassifier = None
+try:
+    import serial                      # pyserial: HC-05 / HC-06 Bluetooth appears as a COM port
+except ImportError:
+    serial = None
+
+
+# ============================================================
+# PROJECT SETTINGS
+# ============================================================
+
+# Excel will ALWAYS be created beside this Python file
+PROJECT_FOLDER = os.path.dirname(os.path.abspath(__file__))
+EXCEL_FILE = os.path.join(PROJECT_FOLDER, "grasp_dataset.xlsx")
+TARGET_DATASET_FILE = os.path.join(PROJECT_FOLDER, "cleaned_grasp_dataset.xlsx")
+# Arduino PCA9685 channel order and physical servo limits supplied for this build.
+ARDUINO_FINGERS = [
+    ("index", 1, 0, 100),
+    ("middle", 3, 55, 155),
+    ("ring", 4, 0, 120),
+    ("pinky", 2, 115, 170),
+]
+TARGET_TOLERANCE_DEG = 12.0
+COUNTDOWN_SECONDS = 10
+
+
+# Layout is designed for a 1280x720 frame; every frame is resized to it.
+FRAME_W = 1280
+FRAME_H = 720
+
+# ------------------------------------------------------------
+# Hand detection settings
+# ------------------------------------------------------------
+SMOOTHING = 0.80
+MIN_DETECTION_CONFIDENCE = 0.60
+MIN_TRACKING_CONFIDENCE = 0.60
+
+# ------------------------------------------------------------
+# Grasp detection - uses ALL FIVE digits (thumb included)
+# ------------------------------------------------------------
+FINGER_BEND_THRESHOLD = 145     # index/middle/ring/pinky angle below this = bent
+THUMB_BEND_THRESHOLD = 150      # thumb angle below this = bent
+THUMB_CONTACT_RATIO = 0.45      # thumb tip this close (x palm length) to a fingertip = thumb engaged
+MIN_BENT_DIGITS = 3             # how many of the 5 digits must be bent for a grasp
+
+# ------------------------------------------------------------
+# Object size, RELATIVE TO THE HAND
+# The prosthetic is treated as a normal adult hand. Its own palm
+# length in the image (wrist -> middle knuckle) is the ruler, so an
+# object of N cm is scaled to the hand's size on screen no matter
+# how far the arm is from the camera.
+# ------------------------------------------------------------
+PALM_LENGTH_CM = 9.5            # wrist -> middle knuckle of a normal adult hand
+MAX_OBJECT_RATIO = 1.15         # objects wider than this x palm length are too big for the hand
+DEFAULT_OBJECT_SIZE_CM = 6.0    # width/diameter of the object, the part the fingers wrap around
+SIZE_STEP_CM = 0.5              # +/- keys change the size by this much
+FIT_TOLERANCE = 1.6             # fingertips within 1.6 x object size = hand is closed on the object (was 1.15: too strict, caused false NO)
+LABEL_USES_OBJECT_SIZE = True   # YES needs enough bent digits AND a closure that fits the object
+
+# ------------------------------------------------------------
+# Anti-glitch settings (grasp YES/NO no longer flips on one noisy frame)
+# ------------------------------------------------------------
+STRONG_BENT_OVERRIDE = True     # if thumb + enough digits are clearly bent, the FIT test is skipped
+STRONG_BENT_DIGITS = 4          # "clearly closed" = this many of the 5 digits bent
+FLAG_HYSTERESIS_DEG = 8         # a digit that is bent stays bent until its angle rises this much above the threshold
+THUMB_CONTACT_HYST = 1.3        # thumb contact distance is allowed to grow x1.3 before the thumb counts as released
+FIT_HYSTERESIS = 1.25           # while grasping, the FIT limit is x1.25 looser
+GRASP_ON_TIME = 0.15            # seconds the grasp must hold before it flips NO -> YES
+GRASP_OFF_TIME = 0.35           # seconds the grasp must be lost before it flips YES -> NO
+
+# ------------------------------------------------------------
+# Ideal-grasp display: if the arm is still and NOT grasping properly,
+# the skeleton animates from the semi-grasped pose to the fully
+# grasped pose for this object size
+# ------------------------------------------------------------
+ASSIST_ENABLED = True
+ASSIST_DELAY = 0.5              # seconds after the motor has stopped before the first ML correction
+ASSIST_SPEED = 0.5              # animation speed (1.0 = whole closing in 1 s)
+SETTLE_THRESHOLD = 0.02         # pose change per frame below this = arm is still
+GRASP_CONFIRM_TIME = 0.6        # seconds the ideal pose is held before it is saved
+SAVE_IDEAL_SAMPLES = True       # written to a SEPARATE sheet, never to "Grasp Dataset"
+
+# ------------------------------------------------------------
+# Dataset collection
+# ------------------------------------------------------------
+POSE_CHANGE_THRESHOLD = 0.015   # pose must change this much before another sample
+SAVE_INTERVAL = 0.15            # minimum seconds between samples
+BALANCE_YES_NO = True           # keep YES and NO counts balanced
+
+
+# ------------------------------------------------------------
+# NEW: thumb rule, object detection, ML, motors
+# ------------------------------------------------------------
+THUMB_REQUIRED = True           # GRASP = YES only if the thumb is bent/engaged (plus MIN_BENT_DIGITS in total)
+FOUR_FINGER_OVERRIDE = True     # ...EXCEPT when all 4 fingers are bent: then the thumb is not demanded (thumb can be straight)
+OBJECT_TOUCH_RATIO = 0.20       # thumb tip within this x palm length of the object outline = thumb touching the object
+ASK_OBJECT_SIZE = False         # False = never ask for the size, it is measured from the object outline automatically
+AUTO_MIN_SEP = 25               # min colour contrast between object and background for auto detection to accept a blob
+OPEN_ANGLE = 160                # all 4 fingers at/above this angle = hand OPEN (0 deg bend): never a grasp, never "corrected"
+GRASP_REQUIRES_CONTACT = True   # YES also needs the skeleton's fingertips to touch the object outline (when one is detected)
+TIP_TOUCH_RATIO = 0.15          # fingertip inside the outline, or within this x palm length of it = touching
+MIN_CONTACT_TIPS = 3            # how many of the 5 tips must touch the outline
+HAND_THICKNESS = 0.27           # finger width (x palm length) used to mask the HAND out of the object search
+
+# Motor feedback loop: motor bends -> wait until it STOPS -> skeleton still not touching -> ML corrects -> repeat
+MOTOR_SETTLE_TIME = 1.0         # pose still for this long = the motor has finished bending
+MOTOR_MIN_WAIT = 2.5            # after the ML sends a correction, give the motor at least this long to move
+MAX_CORRECTION_ROUNDS = 4       # ML correction rounds before it gives up (press A to try again)
+CORRECTION_BOOST = 0.25         # every failed round bends this much MORE than the ML suggested
+MOTOR_WEIGHT = 2.0              # outcomes seen through the camera after a motor move count this much in the ML
+
+OBJECT_DETECTION = True         # OpenCV finds the object and outlines its perimeter
+OBJECT_COLOR = (255, 0, 255)    # bright magenta (BGR)
+OBJECT_AUTO_SIZE = True         # object width is measured from the outline (press D to switch to manual)
+OBJECT_MIN_AREA = 2500
+OBJECT_MAX_AREA = 250000
+
+# ------------------------------------------------------------
+# OBJECT BOX: a fixed 5 x 7 cm box in the centre of the camera view.
+# The object is searched ONLY inside this box, so the background is ignored.
+# ------------------------------------------------------------
+BOX_W_CM = 10.0                  # box width  (portrait)
+BOX_H_CM = 8.0                  # box height (portrait)  - press T to turn it  x 7
+BOX_PX_PER_CM = 40.0            # on-screen scale; press [ or ] until the drawn box matches a real 5 x 7 cm area
+BOX_CENTER = (425, 370)         # centre of the camera area (frame is 850 px wide before the side panel)
+BOX_RING_PX = 8                 # outer ring of the box = guaranteed background (used to learn the background colour)
+BOX_REF_THRESH = 26             # colour difference vs the saved empty box that counts as "object"
+BOX_RING_MIN_THRESH = 22        # same, when no empty-box reference was saved
+BOX_MIN_FILL = 0.04             # object must cover at least 4 % of the box
+BOX_MAX_FILL = 0.92             # ...and less than 92 % (otherwise it is a lighting change, not an object)
+OBJECT_CONFIRM_FRAMES = 3       # frames in a row before an outline is shown (stops flicker)
+OBJECT_HOLD_SEC = 2.0           # keep the last outline this long while the hand covers the object
+BOX_COLOR = (230, 210, 60)      # empty box colour (BGR, cyan)
+BOX_COLOR_FOUND = (100, 225, 140)   # box colour when an object is inside (green)
+
+HISTORY_CSV = os.path.join(PROJECT_FOLDER, "grasp_history.csv")   # persists between runs (the .xlsx is rewritten each run)
+ML_MIN_SAMPLES = 40             # samples (both classes) needed before ML starts refining corrections
+ML_TARGET_PROB = 0.85           # ML picks the smallest correction predicted to succeed with this probability
+USER_WEIGHT = 3.0               # Y/N feedback counts this much more than automatic labels
+PREVIEW_INTERVAL = 0.4          # seconds between ideal-angle recalculations
+
+MOTOR_PORT = None               # e.g. "COM5" (Windows) or "/dev/rfcomm0" (Linux) for the paired HC-05. None = no hardware
+MOTOR_BAUD = 9600
+MOTOR_SEND_INTERVAL = 0.1
+MOTOR_MAX_DEG = 180
+DEFAULT_OPEN_ANGLES = (165, 170, 170, 170, 170)     # replaced by your O / G calibration when done
+DEFAULT_CLOSED_ANGLES = (110, 60, 60, 60, 60)
+
+
+# ============================================================
+# MEDIAPIPE / CAMERA / EXCEL  (created in init_resources)
+# ============================================================
+
+mp_hands = mp.solutions.hands
+hands = None
+camera = None
+workbook = None
+worksheet = None
+ideal_sheet = None
+ideal_row = 1
+header_format = None
+number_format = None
+excel_row = 1
+
+# EXACT columns requested by the project
+headers = [
+    "thumb_angle",
+    "index_angle",
+    "middle_angle",
+    "ring_angle",
+    "pinky_angle",
+    "grasp_success_failure",
+    "object_name"
+]
+
+
+def init_resources():
+    global hands, camera, workbook, worksheet, ideal_sheet, corrections_sheet, feedback_sheet
+    global header_format, number_format
+
+    hands = mp_hands.Hands(
+        static_image_mode=False,
+        max_num_hands=1,
+        model_complexity=1,
+        min_detection_confidence=MIN_DETECTION_CONFIDENCE,
+        min_tracking_confidence=MIN_TRACKING_CONFIDENCE
+    )
+
+    camera = cv2.VideoCapture(0)
+    camera.set(cv2.CAP_PROP_FRAME_WIDTH, FRAME_W)
+    camera.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_H)
+
+    if not camera.isOpened():
+        print("\nERROR: Camera could not be opened.")
+        print("Check whether another application is using the camera.")
+        raise SystemExit
+
+    workbook = xlsxwriter.Workbook(EXCEL_FILE, {"constant_memory": True})
+    worksheet = workbook.add_worksheet("Grasp Dataset")
+
+    header_format = workbook.add_format({
+        "bold": True, "font_size": 12, "align": "center", "valign": "vcenter"
+    })
+    number_format = workbook.add_format({"num_format": "0.00"})
+
+    for column, header in enumerate(headers):
+        worksheet.write(0, column, header, header_format)
+
+    worksheet.set_column(0, 4, 16)
+    worksheet.set_column(5, 5, 24)
+    worksheet.set_column(6, 6, 18)
+
+    # Separate sheet: what the arm really did vs the ideal (fully grasped) pose
+    ideal_sheet = workbook.add_worksheet("Ideal Grasp")
+    names = ("thumb", "index", "middle", "ring", "pinky")
+    ideal_headers = (
+        ["object_name", "object_size_cm", "object_to_palm_ratio"]
+        + [f"real_{n}" for n in names]
+        + [f"ideal_{n}" for n in names]
+        + ["real_grasp", "ideal_grasp"]
+    )
+    for column, header in enumerate(ideal_headers):
+        ideal_sheet.write(0, column, header, header_format)
+    ideal_sheet.set_column(0, 0, 18)
+    ideal_sheet.set_column(1, 12, 14)
+    ideal_sheet.set_column(13, 14, 14)
+
+    # Correction needed for every finger (bend_needed = real - ideal, degrees)
+    corrections_sheet = workbook.add_worksheet("Corrections")
+    corr_headers = (
+        ["object_name", "object_size_cm", "object_to_palm_ratio"]
+        + [f"real_{n}" for n in names] + [f"ideal_{n}" for n in names]
+        + [f"bend_needed_{n}" for n in names] + ["ml_success_prob", "source"]
+    )
+    for column, header in enumerate(corr_headers):
+        corrections_sheet.write(0, column, header, header_format)
+    corrections_sheet.set_column(0, 0, 18)
+    corrections_sheet.set_column(1, 19, 14)
+
+    # Y / N outcome feedback from the person watching the grasp (ML learns from this)
+    feedback_sheet = workbook.add_worksheet("Feedback")
+    fb_headers = (
+        ["object_name", "object_size_cm"] + [f"real_{n}" for n in names]
+        + [f"bend_needed_{n}" for n in names] + ["outcome"]
+    )
+    for column, header in enumerate(fb_headers):
+        feedback_sheet.write(0, column, header, header_format)
+    feedback_sheet.set_column(0, 0, 18)
+    feedback_sheet.set_column(1, 13, 14)
+
+
+# ============================================================
+# GLOBAL VARIABLES
+# ============================================================
+
+current_object = ""
+current_object_size_cm = DEFAULT_OBJECT_SIZE_CM
+finger_thresholds = [THUMB_BEND_THRESHOLD] + [FINGER_BEND_THRESHOLD] * 4
+calib_open = None
+calib_grasp = None
+calib_message = ""
+
+sample_count = 0
+yes_count = 0
+no_count = 0
+ideal_count = 0
+previous_pose = None
+prev_frame_pose = None
+smoothed_landmarks = None
+last_save_time = 0
+running = True
+object_statistics = {}
+hand_label = None               # "Left" / "Right" from MediaPipe (decides which side the palm is on)
+
+# ideal-grasp state
+assist_goal_rel = None          # ML-corrected target skeleton (relative to the wrist) the motors are sent to
+assist_goal_angles = None       # the 5 corrected finger angles
+assist_round = 0                # which correction try we are on (0 = first)
+assist_goal_time = 0.0          # when the current correction was sent
+assist_last_move = None         # last time the pose was still changing (= motor / arm moving)
+assist_exhausted = False        # all rounds used
+initial_grasp_active = False    # dataset-driven motor grasp has been commanded
+assist_flip = False             # press F if the fingers curl the wrong way
+force_assist = False            # press A to skip the wait
+
+
+class Landmark:
+    __slots__ = ("x", "y", "z")
+
+    def __init__(self, x, y, z):
+        self.x = x
+        self.y = y
+        self.z = z
+
+
+# ============================================================
+# ANGLE CALCULATION
+# ============================================================
+
+def to_px(lm):
+    """
+    Landmarks are normalized separately in x and y, which stretches a
+    16:9 frame. Convert to pixel-proportional space (z scales like x)
+    so angles and distances are geometrically correct.
+    """
+    return np.array([lm.x * FRAME_W, lm.y * FRAME_H, lm.z * FRAME_W])
+
+
+def calculate_angle(a, b, c):
+    """Angle ABC (degrees) measured at B."""
+    vector_ba = to_px(a) - to_px(b)
+    vector_bc = to_px(c) - to_px(b)
+
+    magnitude_ba = np.linalg.norm(vector_ba)
+    magnitude_bc = np.linalg.norm(vector_bc)
+
+    if magnitude_ba == 0 or magnitude_bc == 0:
+        return 0.0
+
+    cosine_value = np.dot(vector_ba, vector_bc) / (magnitude_ba * magnitude_bc)
+    cosine_value = np.clip(cosine_value, -1.0, 1.0)
+
+    return float(np.degrees(np.arccos(cosine_value)))
+
+
+def get_finger_angles(landmarks):
+    thumb_angle = calculate_angle(landmarks[1], landmarks[2], landmarks[4])
+    index_angle = calculate_angle(landmarks[5], landmarks[6], landmarks[8])
+    middle_angle = calculate_angle(landmarks[9], landmarks[10], landmarks[12])
+    ring_angle = calculate_angle(landmarks[13], landmarks[14], landmarks[16])
+    pinky_angle = calculate_angle(landmarks[17], landmarks[18], landmarks[20])
+
+    return (thumb_angle, index_angle, middle_angle, ring_angle, pinky_angle)
+
+
+# ============================================================
+# SMOOTH HAND LANDMARKS
+# ============================================================
+
+def smooth_hand_landmarks(new_landmarks):
+    global smoothed_landmarks
+
+    if smoothed_landmarks is None:
+        smoothed_landmarks = [[lm.x, lm.y, lm.z] for lm in new_landmarks]
+    else:
+        for i, lm in enumerate(new_landmarks):
+            smoothed_landmarks[i][0] = SMOOTHING * smoothed_landmarks[i][0] + (1 - SMOOTHING) * lm.x
+            smoothed_landmarks[i][1] = SMOOTHING * smoothed_landmarks[i][1] + (1 - SMOOTHING) * lm.y
+            smoothed_landmarks[i][2] = SMOOTHING * smoothed_landmarks[i][2] + (1 - SMOOTHING) * lm.z
+
+    return smoothed_landmarks
+
+
+def lm_from_list(points):
+    return [Landmark(x, y, z) for x, y, z in points]
+
+
+def lm_from_px(pts):
+    """(21,3) pixel-space array -> Landmark objects."""
+    return [Landmark(p[0] / FRAME_W, p[1] / FRAME_H, p[2] / FRAME_W) for p in pts]
+
+
+def lm_to_px(landmarks):
+    return np.array([to_px(lm) for lm in landmarks])
+
+
+# ============================================================
+# OBJECT SIZE RELATIVE TO THE HAND
+# ============================================================
+
+def object_px(palm_px):
+    """Object width in pixels, scaled by the hand's own size on screen."""
+    return current_object_size_cm / PALM_LENGTH_CM * palm_px
+
+
+def tip_gap(pts):
+    """Distance from the thumb tip to the middle of the four fingertips (the hand's 'aperture')."""
+    tips = pts[[8, 12, 16, 20]].mean(axis=0)
+    return float(np.linalg.norm(pts[4] - tips))
+
+
+# ============================================================
+# AUTOMATIC GRASP DETECTION  (all five digits + object size)
+# ============================================================
+
+def touches_object(point_px, palm_px, ratio=None):
+    """True if the point is inside the detected object outline, or within `ratio` x palm of it."""
+    if detected_object is None or palm_px <= 0:
+        return False
+    ratio = OBJECT_TOUCH_RATIO if ratio is None else ratio
+    d = cv2.pointPolygonTest(detected_object["contour"], (float(point_px[0]), float(point_px[1])), True)
+    return d >= -ratio * palm_px
+
+
+def tip_contacts(pts):
+    """[thumb, index, middle, ring, pinky] -> True if that fingertip touches the object outline. None if no object found."""
+    if detected_object is None:
+        return None
+    palm = float(np.linalg.norm(pts[0][:2] - pts[9][:2]))
+    return [touches_object(pts[i][:2], palm, TIP_TOUCH_RATIO) for i in (4, 8, 12, 16, 20)]
+
+
+def thumb_satisfied(flags):
+    """Thumb rule: thumb engaged, OR rule switched off, OR all four fingers are bent."""
+    if flags[0] or not THUMB_REQUIRED:
+        return True
+    return FOUR_FINGER_OVERRIDE and sum(flags[1:]) >= 4
+
+
+def thumb_is_engaged(landmarks, was_engaged=False):
+    """
+    Thumb counts as bent if its angle is small, OR its tip is close to
+    the other fingertips (opposition / pinch / wrap).
+    was_engaged adds hysteresis so the thumb does not flicker at the threshold.
+    """
+    thumb_angle = calculate_angle(landmarks[1], landmarks[2], landmarks[4])
+
+    palm_size = np.linalg.norm(to_px(landmarks[0]) - to_px(landmarks[9]))
+    if palm_size == 0:
+        return False, thumb_angle, 9.99
+
+    thumb_tip = to_px(landmarks[4])
+    nearest = min(
+        np.linalg.norm(thumb_tip - to_px(landmarks[i])) for i in (8, 12, 16, 20)
+    )
+    contact_ratio = float(nearest / palm_size)
+
+    angle_limit = finger_thresholds[0] + (FLAG_HYSTERESIS_DEG if was_engaged else 0)
+    contact_limit = THUMB_CONTACT_RATIO * (THUMB_CONTACT_HYST if was_engaged else 1.0)
+    touching = touches_object(thumb_tip, palm_size)
+    engaged = (thumb_angle < angle_limit) or (contact_ratio < contact_limit) or touching
+    return engaged, thumb_angle, contact_ratio
+
+
+def digit_flags(landmarks, prev_flags=None):
+    """[thumb, index, middle, ring, pinky] -> True if that digit is bent (with hysteresis if prev_flags given)."""
+    angles = get_finger_angles(landmarks)
+    thumb_on, _, contact_ratio = thumb_is_engaged(landmarks, bool(prev_flags and prev_flags[0]))
+    flags = [thumb_on]
+    for i in range(1, 5):
+        limit = finger_thresholds[i] + (FLAG_HYSTERESIS_DEG if (prev_flags and prev_flags[i]) else 0)
+        flags.append(angles[i] < limit)
+    return flags, contact_ratio
+
+
+def detect_grasp(landmarks, prev_flags=None, prev_grasp=False):
+    """
+    Returns a dict:
+      is_grasp  - saved as YES when True
+      flags     - which of the 5 digits are bent
+      bent      - number of bent digits (0-5)
+      ratio     - fingertip gap / object size (<= FIT_TOLERANCE means closed on the object)
+      contact   - thumb contact ratio
+    prev_flags / prev_grasp = last STABLE state, used only for hysteresis.
+    """
+    flags, contact = digit_flags(landmarks, prev_flags)
+    bent = sum(flags)
+
+    pts = lm_to_px(landmarks)
+    palm = np.linalg.norm(pts[0] - pts[9])
+    obj = object_px(palm)
+    ratio = tip_gap(pts) / obj if obj > 0 else 9.99
+
+    tolerance = FIT_TOLERANCE * (FIT_HYSTERESIS if prev_grasp else 1.0)
+    bent_ok = bent >= MIN_BENT_DIGITS
+    fits = ratio <= tolerance
+    strong = STRONG_BENT_OVERRIDE and bent >= STRONG_BENT_DIGITS
+    thumb_ok = thumb_satisfied(flags)
+
+    contacts = tip_contacts(pts)
+    touch = sum(contacts) if contacts is not None else None
+    contact_ok = (not GRASP_REQUIRES_CONTACT) or contacts is None or touch >= MIN_CONTACT_TIPS
+
+    angles = get_finger_angles(landmarks)
+    is_open = all(angles[i] >= OPEN_ANGLE for i in range(1, 5))        # 0 deg bend: nothing is bent
+
+    is_grasp = (bent_ok and thumb_ok and contact_ok and not is_open
+                and (fits or strong or not LABEL_USES_OBJECT_SIZE))
+
+    return {"is_grasp": is_grasp, "flags": flags, "bent": bent,
+            "ratio": float(ratio), "contact": contact,
+            "touch": touch, "contacts": contacts, "contact_ok": contact_ok, "open": is_open}
+
+
+class GraspStabilizer:
+    """
+    Debounce: the YES/NO shown and saved only flips after the new state has
+    lasted GRASP_ON_TIME (NO->YES) or GRASP_OFF_TIME (YES->NO) seconds.
+    One noisy frame can no longer flip the result.
+    """
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.state = False
+        self.flags = None
+        self.pending_since = None
+
+    def update(self, raw, flags, now):
+        self.flags = flags
+        if raw == self.state:
+            self.pending_since = None
+        else:
+            if self.pending_since is None:
+                self.pending_since = now
+            need = GRASP_ON_TIME if raw else GRASP_OFF_TIME
+            if now - self.pending_since >= need:
+                self.state = raw
+                self.pending_since = None
+        return self.state
+
+
+stabilizer = GraspStabilizer()
+
+
+def calibrate(kind, angles):
+    """
+    Press O with the arm OPEN, then G with the arm GRASPING.
+    Each digit gets its own bend threshold between its open and grasp angle.
+    """
+    global calib_open, calib_grasp, finger_thresholds, calib_message
+
+    if kind == "open":
+        calib_open = tuple(angles)
+        calib_message = "OPEN POSE SAVED - NOW GRASP + PRESS G"
+    else:
+        calib_grasp = tuple(angles)
+        calib_message = "GRASP POSE SAVED - NOW OPEN + PRESS O"
+
+    print()
+    print(f"Calibration {kind}:", [round(a, 1) for a in angles])
+
+    if calib_open is None or calib_grasp is None:
+        return
+
+    names = ["thumb", "index", "middle", "ring", "pinky"]
+    new_thresholds = list(finger_thresholds)
+
+    for i in range(5):
+        change = calib_open[i] - calib_grasp[i]
+        if change >= 12:
+            new_thresholds[i] = calib_grasp[i] + 0.65 * change
+        else:
+            print(f"  {names[i]}: barely changed ({change:.1f} deg) - keeping {finger_thresholds[i]:.0f}")
+
+    finger_thresholds = new_thresholds
+    calib_message = "CALIBRATED"
+    print("Thresholds now:", {n: round(t, 1) for n, t in zip(names, finger_thresholds)})
+
+
+# ============================================================
+# POSE VECTOR / MOTION
+# ============================================================
+
+def get_pose_vector(landmarks):
+    return np.array([a / 180.0 for a in get_finger_angles(landmarks)])
+
+
+def has_pose_changed(landmarks):
+    global previous_pose
+
+    current_pose = get_pose_vector(landmarks)
+
+    if previous_pose is None:
+        previous_pose = current_pose
+        return True
+
+    if np.linalg.norm(current_pose - previous_pose) > POSE_CHANGE_THRESHOLD:
+        previous_pose = current_pose
+        return True
+
+    return False
+
+
+def frame_is_moving(landmarks):
+    """True while the arm is still changing pose frame to frame."""
+    global prev_frame_pose
+
+    pose = get_pose_vector(landmarks)
+    moving = (
+        prev_frame_pose is not None
+        and np.linalg.norm(pose - prev_frame_pose) > SETTLE_THRESHOLD
+    )
+    prev_frame_pose = pose
+    return moving
+
+
+# ============================================================
+# IDEAL GRASP  (semi-grasped -> fully grasped on THIS object)
+# ============================================================
+# Each digit keeps its real bone lengths and position and is flexed
+# about its own bending axis, starting from the pose the arm is
+# really in, so a semi-grasped hand only closes the remaining way.
+#
+# DIRECTION: fingers curl toward the PALM SIDE, worked out from the
+# hand's geometry plus MediaPipe's Left/Right label (the image is
+# mirrored before detection):
+#     normal = (index knuckle - wrist) x (pinky knuckle - wrist)
+#     Right hand: palm side = -normal      Left hand: palm side = +normal
+# If it ever curls backwards on your prosthetic, press F to flip.
+#
+# AMOUNT: it closes until the thumb-to-fingertip gap equals the
+# object's width (scaled to the hand), with enough digits bent.
+
+THUMB_OPPOSITION_DEG = 60       # how far the thumb swings across the palm at full closing
+
+ASSIST_CHAINS = [
+    # (landmark chain, extra flexion in degrees at full closing for each joint)
+    ((1, 2, 3, 4),     (0, 40, 55)),    # thumb
+    ((5, 6, 7, 8),     (55, 85, 55)),   # index
+    ((9, 10, 11, 12),  (55, 85, 55)),   # middle
+    ((13, 14, 15, 16), (55, 85, 55)),   # ring
+    ((17, 18, 19, 20), (55, 85, 55)),   # pinky
+]
+
+
+def rotate_about(point, pivot, axis, angle):
+    v = point - pivot
+    c, s_ = math.cos(angle), math.sin(angle)
+    return pivot + v * c + np.cross(axis, v) * s_ + axis * np.dot(axis, v) * (1 - c)
+
+
+def bend_chain(pts, chain, flex, axis, sign, level):
+    out = pts.copy()
+    for k in range(len(chain) - 1):
+        angle = math.radians(flex[k] * level) * sign
+        pivot = out[chain[k]].copy()
+        for j in chain[k + 1:]:
+            out[j] = rotate_about(out[j], pivot, axis, angle)
+    return out
+
+
+def palm_side_direction(normal):
+    """Unit vector pointing out of the palm, or None if the hand side is unknown."""
+    if hand_label == "Right":
+        direction = -normal
+    elif hand_label == "Left":
+        direction = normal
+    else:
+        return None
+    return -direction if assist_flip else direction
+
+
+def assist_points(pts, level):
+    """pts: (21,3) pixel-space array. Returns a copy with every digit flexed further by `level` (0..1)."""
+    out = pts.copy()
+
+    palm_center = (pts[0] + pts[5] + pts[9] + pts[13] + pts[17]) / 5.0
+    normal = np.cross(pts[5] - pts[0], pts[17] - pts[0])
+    normal_len = np.linalg.norm(normal)
+    if normal_len == 0:
+        return out
+    normal = normal / normal_len
+    palm_dir = palm_side_direction(normal)
+
+    for chain, flex in ASSIST_CHAINS:
+        src = pts
+        if chain[0] == 1 and level > 0:
+            # thumb opposition: swing the thumb across the palm toward the fingers
+            best_opp, best_d = 1, None
+            for sign in (1, -1):
+                test = pts.copy()
+                for j in (2, 3, 4):
+                    test[j] = rotate_about(pts[j], pts[1], normal, math.radians(THUMB_OPPOSITION_DEG) * sign)
+                d = np.linalg.norm(test[4] - palm_center)
+                if best_d is None or d < best_d:
+                    best_opp, best_d = sign, d
+            src = pts.copy()
+            for j in (2, 3, 4):
+                src[j] = rotate_about(pts[j], pts[1], normal,
+                                      math.radians(THUMB_OPPOSITION_DEG * level) * best_opp)
+            out[2], out[3], out[4] = src[2], src[3], src[4]
+
+        first_bone = src[chain[1]] - src[chain[0]]
+        first_len = np.linalg.norm(first_bone)
+        if first_len == 0:
+            continue
+
+        axis = np.cross(normal, first_bone / first_len)
+        axis_len = np.linalg.norm(axis)
+        if axis_len < 1e-6:
+            axis = pts[17] - pts[5]
+            axis_len = np.linalg.norm(axis)
+            if axis_len == 0:
+                continue
+        axis = axis / axis_len
+
+        if palm_dir is not None:
+            # curl so the fingertip moves toward the palm side
+            scores = []
+            for sign in (1, -1):
+                test = bend_chain(src, chain, flex, axis, sign, 0.3)
+                scores.append(float(np.dot(test[chain[-1]] - src[chain[-1]], palm_dir)))
+            best_sign = 1 if scores[0] >= scores[1] else -1
+        else:
+            # label unknown: pick the direction that ends nearer the palm centre
+            best_sign, best_dist = 1, None
+            for sign in (1, -1):
+                test = bend_chain(src, chain, flex, axis, sign, 1.0)
+                dist = np.linalg.norm(test[chain[-1]] - palm_center)
+                if best_dist is None or dist < best_dist:
+                    best_sign, best_dist = sign, dist
+            if assist_flip:
+                best_sign = -best_sign
+
+        bent = bend_chain(src, chain, flex, axis, best_sign, level)
+        for j in chain[1:]:
+            out[j] = bent[j]
+
+    return out
+
+
+def ideal_target_level(real_landmarks):
+    """
+    How much further to close from the REAL pose until the fingertips TOUCH the object outline
+    (if the outline is known) or, failing that, until the thumb-to-fingertip gap equals the object width.
+    Returns (level 0..1, achieved).
+    """
+    pts = lm_to_px(real_landmarks)
+    palm = np.linalg.norm(pts[0] - pts[9])
+    if palm == 0:
+        return 1.0, False
+    obj = object_px(palm)
+
+    for use_contact in ((True, False) if detected_object is not None else (False,)):
+        for step in range(0, 51):
+            level = step / 50.0
+            closed = assist_points(pts, level)
+            flags, _ = digit_flags(lm_from_px(closed))
+            if sum(flags) < MIN_BENT_DIGITS or not thumb_satisfied(flags):
+                continue
+            if use_contact:
+                contacts = tip_contacts(closed)
+                if contacts is not None and sum(contacts) >= MIN_CONTACT_TIPS:
+                    return level, True
+            elif tip_gap(closed) <= obj:
+                return level, True
+
+    return 1.0, False
+
+
+def reset_assist():
+    global assist_goal_rel, assist_goal_angles, assist_round, assist_goal_time
+    global assist_last_move, assist_exhausted
+
+    assist_goal_rel = None
+    assist_goal_angles = None
+    assist_round = 0
+    assist_goal_time = 0.0
+    assist_last_move = None
+    assist_exhausted = False
+
+
+def invalidate_assist_target():
+    global assist_goal_rel, assist_goal_angles, assist_exhausted
+    assist_goal_rel = None
+    assist_goal_angles = None
+    assist_exhausted = False
+
+
+def save_ideal(real_landmarks, ideal_landmarks, real_label, ideal_label):
+    global ideal_row, ideal_count
+
+    real_angles = get_finger_angles(real_landmarks)
+    ideal_angles = get_finger_angles(ideal_landmarks)
+    ratio = current_object_size_cm / PALM_LENGTH_CM
+
+    ideal_sheet.write(ideal_row, 0, current_object)
+    ideal_sheet.write_number(ideal_row, 1, current_object_size_cm, number_format)
+    ideal_sheet.write_number(ideal_row, 2, ratio, number_format)
+    for i in range(5):
+        ideal_sheet.write_number(ideal_row, 3 + i, real_angles[i], number_format)
+        ideal_sheet.write_number(ideal_row, 8 + i, ideal_angles[i], number_format)
+    ideal_sheet.write(ideal_row, 13, real_label)
+    ideal_sheet.write(ideal_row, 14, ideal_label)
+
+    ideal_row += 1
+    ideal_count += 1
+    write_correction_row()
+    print(f"IDEAL | {current_object} ({current_object_size_cm:.1f} cm) | "
+          f"real {[round(a) for a in real_angles]} -> ideal {[round(a) for a in ideal_angles]}")
+
+
+def log_motor_outcome(real_angles, success):
+    """What the camera saw AFTER the motor finished: touching the object = success, not touching = failure. ML learns from it."""
+    history_append(real_angles, "YES" if success else "NO", "motor")
+    grasp_model.train()
+    print(f"MOTOR RESULT | {'TOUCHING - SUCCESS' if success else 'NOT TOUCHING - FAILED'} | "
+          f"real {[round(a) for a in real_angles]} | ML: {grasp_model.status()}")
+
+
+def start_correction(real_landmarks, now):
+    """
+    The ML picks the corrected finger angles for the REAL pose the motor stopped in.
+    The green skeleton is bent to them and the same angles are sent to the motors.
+    Every failed round bends further than the last one.
+    """
+    global assist_goal_rel, assist_goal_angles, assist_goal_time
+    global preview_real, preview_final, preview_p, preview_src
+
+    pts = lm_to_px(real_landmarks)
+    real = np.array(get_finger_angles(real_landmarks))
+
+    level, _ = ideal_target_level(real_landmarks)
+    geo = np.array(get_finger_angles(lm_from_px(assist_points(pts, level))))
+    final, prob, source = grasp_model.refine(real, geo, current_object_size_cm / PALM_LENGTH_CM)
+    if assist_round > 0:
+        final = real + (final - real) * (1.0 + CORRECTION_BOOST * assist_round)
+    final = np.minimum(np.clip(final, 20.0, 180.0), real)          # a correction only ever bends MORE
+
+    # bend the drawn skeleton until its finger angles match the ML target
+    best_level, best_err = level, None
+    for step in range(0, 61):
+        lv = step / 50.0
+        angles = np.array(get_finger_angles(lm_from_px(assist_points(pts, lv))))
+        err = float(np.linalg.norm(angles - final))
+        if best_err is None or err < best_err:
+            best_level, best_err = lv, err
+    goal = assist_points(pts, best_level)
+
+    assist_goal_rel = goal - pts[0]
+    assist_goal_angles = final
+    assist_goal_time = now
+    preview_real, preview_final, preview_p, preview_src = real, final, prob, source
+
+    if SAVE_IDEAL_SAMPLES:
+        ideal_lms = lm_from_px(goal)
+        ideal_info = detect_grasp(ideal_lms)
+        save_ideal(real_landmarks, ideal_lms, "NO", "YES" if ideal_info["is_grasp"] else "NO")
+
+
+def goal_landmarks(real_landmarks):
+    """Corrected (green) skeleton, kept on the wrist so it follows the arm."""
+    if assist_goal_rel is None:
+        return None
+    wrist = lm_to_px(real_landmarks)[0]
+    return lm_from_px(assist_goal_rel + wrist)
+
+
+def update_assist(real_landmarks, real_info, moving, now, dt):
+    """
+    Motor feedback loop. Returns (corrected_landmarks or None, message).
+
+      HAND OPEN (0 deg bend)       -> NO grasp, nothing is bent or corrected
+      motor moving / settling      -> wait until the motor has FINISHED bending
+      motor finished + touching    -> success (logged for the ML)
+      motor finished + NOT touching-> the ML corrects the angles, the motor is sent there, repeat
+    """
+    global assist_goal_rel, assist_goal_angles, assist_round, assist_last_move
+    global assist_exhausted, force_assist, initial_grasp_active
+
+    if not ASSIST_ENABLED:
+        return None, ""
+
+    if assist_last_move is None or moving:
+        assist_last_move = now
+    still_for = now - assist_last_move
+    real_angles = get_finger_angles(real_landmarks)
+
+    # 1) hand open: 0 degrees of bend -> no grasp, no correction
+    if real_info["open"] and not initial_grasp_active:
+        reset_assist()
+        force_assist = False
+        return None, "HAND OPEN - 0 DEG BEND - NO GRASP"
+
+    # 2) skeleton bent AND touching the object: done
+    if real_info["is_grasp"]:
+        if assist_goal_rel is not None:
+            log_motor_outcome(real_angles, True)
+        assist_goal_rel = None
+        assist_goal_angles = None
+        assist_round = 0
+        assist_exhausted = False
+        initial_grasp_active = False
+        force_assist = False
+        return None, ""
+
+    # A key: start a fresh correction right now
+    if force_assist:
+        force_assist = False
+        assist_round = 0
+        assist_exhausted = False
+        start_correction(real_landmarks, now)
+        return goal_landmarks(real_landmarks), f"ML CORRECTION 1/{MAX_CORRECTION_ROUNDS} SENT"
+
+    # 3) motor (or arm) still moving: wait for it to FINISH
+    if moving or still_for < MOTOR_SETTLE_TIME:
+        return goal_landmarks(real_landmarks), ("MOTOR MOVING - WAITING" if moving else "MOTOR SETTLING...")
+
+    # 4) motor finished, a correction is running, but the skeleton still does not touch
+    if assist_goal_rel is not None:
+        view = goal_landmarks(real_landmarks)
+        if assist_exhausted:
+            return view, "CORRECTION LIMIT - PRESS A"
+        tag = f"{assist_round + 1}/{MAX_CORRECTION_ROUNDS}"
+        if now - assist_goal_time < MOTOR_MIN_WAIT:
+            return view, (f"ML CORRECTION {tag} - WAITING" if motors.enabled
+                          else f"CORRECTION {tag} - MOTORS OFF (B)")
+        log_motor_outcome(real_angles, False)               # this try failed: the ML learns from it
+        if assist_round + 1 >= MAX_CORRECTION_ROUNDS:
+            assist_exhausted = True
+            initial_grasp_active = False
+            return view, "CORRECTION LIMIT - PRESS A"
+        assist_round += 1
+        start_correction(real_landmarks, now)
+        return goal_landmarks(real_landmarks), f"ML CORRECTION {assist_round + 1}/{MAX_CORRECTION_ROUNDS} SENT"
+
+    # 5) motor finished, first time, not touching: start correcting
+    wait = MOTOR_SETTLE_TIME + ASSIST_DELAY
+    if still_for < wait:
+        return None, f"MOTOR DONE - ML IN {math.ceil(wait - still_for)}s"
+    start_correction(real_landmarks, now)
+    return goal_landmarks(real_landmarks), f"ML CORRECTION 1/{MAX_CORRECTION_ROUNDS} SENT"
+
+
+# ============================================================
+# OBJECT HANDLING
+# ============================================================
+
+def start_new_object(object_name, size_cm):
+    global current_object, current_object_size_cm
+    global previous_pose, prev_frame_pose, smoothed_landmarks, yes_count, no_count
+
+    current_object = object_name.strip()
+    current_object_size_cm = size_cm
+
+    previous_pose = None
+    prev_frame_pose = None
+    smoothed_landmarks = None
+    yes_count = 0
+    no_count = 0
+    reset_assist()
+    clear_preview()
+    stabilizer.reset()
+    reset_object_tracking()
+    grasp_model.train()
+
+    if current_object not in object_statistics:
+        object_statistics[current_object] = {"YES": 0, "NO": 0}
+
+    ratio = size_cm / PALM_LENGTH_CM
+    print()
+    print("=" * 60)
+    print("OBJECT:", current_object)
+    print(f"SIZE  : {'measured automatically from the object outline' if auto_object_size else f'{size_cm:.1f} cm'}")
+    if ratio > MAX_OBJECT_RATIO:
+        print("WARNING: this object is too big for a normal-size hand to wrap.")
+    print("=" * 60)
+
+
+def ask_object_size():
+    print("Object width/diameter in cm (the part the fingers wrap around).")
+    text = input(f"Size [Enter = {DEFAULT_OBJECT_SIZE_CM:.1f}]: ").strip()
+    if text == "":
+        return DEFAULT_OBJECT_SIZE_CM
+    try:
+        value = float(text)
+        if value > 0:
+            return value
+    except ValueError:
+        pass
+    print(f"Not a valid size, using {DEFAULT_OBJECT_SIZE_CM:.1f} cm.")
+    return DEFAULT_OBJECT_SIZE_CM
+
+
+def can_save(label):
+    """Keep YES and NO balanced: after an extra YES the next sample must be NO, and vice versa."""
+    if not BALANCE_YES_NO:
+        return True
+    if label == "YES" and yes_count > no_count:
+        return False
+    if label == "NO" and no_count > yes_count:
+        return False
+    return True
+
+
+# ============================================================
+# SAVE SAMPLE TO EXCEL
+# ============================================================
+
+def save_sample(landmarks, label):
+    global excel_row, sample_count, yes_count, no_count
+
+    angles = get_finger_angles(landmarks)
+
+    for column, value in enumerate(angles):
+        worksheet.write_number(excel_row, column, value, number_format)
+
+    worksheet.write(excel_row, 5, label)
+    worksheet.write(excel_row, 6, current_object)
+
+    excel_row += 1
+    sample_count += 1
+
+    if label == "YES":
+        yes_count += 1
+        object_statistics[current_object]["YES"] += 1
+    else:
+        no_count += 1
+        object_statistics[current_object]["NO"] += 1
+
+    history_append(angles, label, "rule")
+    if sample_count % 50 == 0:
+        grasp_model.train()
+    print(f"SAVED | {current_object} | {label} | YES={yes_count} | NO={no_count}")
+
+
+# ============================================================
+# OBJECT DETECTION (OpenCV): perimeter highlighted automatically
+# ============================================================
+
+detected_object = None
+object_cm_smooth = None
+auto_object_size = OBJECT_AUTO_SIZE
+corrections_sheet = None
+feedback_sheet = None
+corr_row = 1
+fb_row = 1
+last_real_angles = None
+
+# latest ideal / correction (shared with the display, Excel and motors)
+preview_real = None
+preview_final = None
+preview_p = None
+preview_src = "geometric"
+last_preview_time = 0.0
+
+
+# ---- object box state ----
+box_landscape = False
+box_px_per_cm = BOX_PX_PER_CM
+box_ref = None                  # BGR crop of the EMPTY box (press R)
+box_ref_lab = None
+obj_latched = None
+obj_latched_time = 0.0
+obj_streak = 0
+
+
+def box_rect():
+    """(x1, y1, x2, y2) of the 5 x 7 cm box, centred in the camera area."""
+    w_cm, h_cm = (BOX_H_CM, BOX_W_CM) if box_landscape else (BOX_W_CM, BOX_H_CM)
+    w = int(round(w_cm * box_px_per_cm))
+    h = int(round(h_cm * box_px_per_cm))
+    cx, cy = BOX_CENTER
+    return cx - w // 2, cy - h // 2, cx + w // 2, cy + h // 2
+
+
+def reset_object_tracking():
+    global obj_latched, obj_streak, object_cm_smooth, detected_object
+    obj_latched = None
+    obj_streak = 0
+    object_cm_smooth = None
+    detected_object = None
+
+
+def invalidate_box_reference():
+    global box_ref, box_ref_lab
+    box_ref = None
+    box_ref_lab = None
+    reset_object_tracking()
+
+
+def rotate_box():
+    global box_landscape
+    box_landscape = not box_landscape
+    invalidate_box_reference()
+    print("Box:", "7 x 5 cm (landscape)" if box_landscape else "5 x 7 cm (portrait)")
+
+
+def scale_box(delta):
+    global box_px_per_cm
+    box_px_per_cm = float(min(60.0, max(20.0, box_px_per_cm + delta)))
+    invalidate_box_reference()
+    print(f"Box scale: {box_px_per_cm:.0f} px per cm")
+
+
+def capture_box_reference(frame):
+    """Save what the EMPTY box looks like, so anything new inside it is the object."""
+    global box_ref, box_ref_lab, calib_message
+    x1, y1, x2, y2 = box_rect()
+    crop = frame[y1:y2, x1:x2].copy()
+    box_ref = crop
+    box_ref_lab = cv2.cvtColor(cv2.GaussianBlur(crop, (5, 5), 0), cv2.COLOR_BGR2LAB).astype(np.float32)
+    reset_object_tracking()
+    calib_message = "EMPTY BOX SAVED AS BACKGROUND"
+    print("Empty box saved as background reference.")
+
+
+_LAB_WEIGHT = np.array([0.5, 1.0, 1.0], np.float32)     # lightness counts half, so shadows are ignored
+
+
+def hand_bone_mask(hand_norm, x1, y1, w, h):
+    """
+    Mask of the HAND ITSELF: fingers as thick lines along the bones + the palm.
+    NOT the convex hull: in a grasp the object sits INSIDE the hull, between thumb and fingers.
+    Returns (mask, palm_px).
+    """
+    pts = [(int(round(p[0] * FRAME_W)) - x1, int(round(p[1] * FRAME_H)) - y1) for p in hand_norm]
+    palm = math.hypot((hand_norm[0][0] - hand_norm[9][0]) * FRAME_W,
+                      (hand_norm[0][1] - hand_norm[9][1]) * FRAME_H)
+    t = max(9, int(HAND_THICKNESS * palm))
+    mask = np.zeros((h, w), np.uint8)
+    for a, b in HAND_CONNECTIONS:
+        cv2.line(mask, pts[a], pts[b], 255, t, cv2.LINE_8)
+    for p in pts:
+        cv2.circle(mask, p, t // 2, 255, -1)
+    palm_poly = cv2.convexHull(np.array([pts[i] for i in (0, 1, 5, 9, 13, 17)], np.int32))
+    cv2.fillConvexPoly(mask, palm_poly, 255)
+    return mask, palm
+
+
+def _fit_free_arc(c, hull, dist_hand, palm):
+    """
+    The hand hides part of a round object. Fit a circle to the part of its edge that is NOT next to the hand
+    and use that circle as the outline. Returns (cx, cy, r) or None if the edge is not a clean circle arc.
+    """
+    H, W = dist_hand.shape
+    pts = c[:, 0, :].astype(np.float64)
+    xi = np.clip(pts[:, 0].astype(int), 0, W - 1)
+    yi = np.clip(pts[:, 1].astype(int), 0, H - 1)
+    m = BOX_RING_PX + 3
+    keep = ((dist_hand[yi, xi] > max(6.0, 0.04 * palm))
+            & (pts[:, 0] > m) & (pts[:, 0] < W - m) & (pts[:, 1] > m) & (pts[:, 1] < H - m))
+    free = pts[keep]
+    if len(free) < 30:
+        return None
+
+    A = np.column_stack([2 * free[:, 0], 2 * free[:, 1], np.ones(len(free))])
+    b = (free ** 2).sum(axis=1)
+    sol = np.linalg.lstsq(A, b, rcond=None)[0]
+    cx, cy = float(sol[0]), float(sol[1])
+    r2 = float(sol[2]) + cx * cx + cy * cy
+    if r2 <= 0:
+        return None
+    r = math.sqrt(r2)
+
+    resid = float(np.abs(np.hypot(free[:, 0] - cx, free[:, 1] - cy) - r).mean() / r)
+    ang = np.sort(np.arctan2(free[:, 1] - cy, free[:, 0] - cx))
+    gaps = np.diff(np.concatenate([ang, [ang[0] + 2 * math.pi]]))
+    span = 2 * math.pi - float(gaps.max())
+    if resid > 0.08 or span < math.radians(100):
+        return None
+    if not (0.12 * palm <= r <= 0.7 * palm):
+        return None
+    circle_area = math.pi * r * r
+    hull_area = max(1.0, cv2.contourArea(hull))
+    if circle_area < 0.85 * hull_area or circle_area > 2.5 * hull_area:
+        return None
+    return cx, cy, r
+
+
+def _best_blob(fg, inner_area, inner_hw, hand_mask, ctx):
+    """
+    Clean a boolean foreground mask and return (contour, completed) for the best object blob, or None.
+    With a hand present (ctx) a blob only counts as the object if it is the right size for THIS hand,
+    sits in the hand's grasp aperture and touches/is next to the hand. Background things (posters,
+    doors, shelves) are bigger than the hand or far from it, so they are rejected.
+    """
+    mask = fg.astype(np.uint8) * 255
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    h, w = mask.shape
+    ih, iw = inner_hw
+
+    dist_hand = None
+    if ctx is not None:
+        dist_hand = cv2.distanceTransform((hand_mask == 0).astype(np.uint8), cv2.DIST_L2, 3)
+
+    best, best_score = None, 0.0
+    for c in contours:
+        a = cv2.contourArea(c)
+        if a < BOX_MIN_FILL * inner_area or a > BOX_MAX_FILL * inner_area:
+            continue
+        x, y, bw, bh = cv2.boundingRect(c)
+        if bw >= 0.95 * iw and bh >= 0.95 * ih:         # spans the whole box = background structure
+            continue
+        hull = cv2.convexHull(c)
+        solidity = a / max(1.0, cv2.contourArea(hull))
+        if solidity < (0.75 if ctx is not None else 0.85):
+            continue
+        m_ = cv2.moments(c)
+        if m_["m00"] == 0:
+            continue
+        cx, cy = m_["m10"] / m_["m00"], m_["m01"] / m_["m00"]
+
+        if ctx is not None:
+            palm = ctx["palm"]
+            (_, _), (rw, rh), _ = cv2.minAreaRect(hull)
+            side = min(rw, rh)
+            if side > MAX_OBJECT_RATIO * palm or side < 0.15 * palm:
+                continue                                 # wrong size for something held in this hand
+            xi = np.clip(c[:, 0, 0], 0, w - 1)
+            yi = np.clip(c[:, 0, 1], 0, h - 1)
+            if float(dist_hand[yi, xi].min()) > 0.35 * palm:
+                continue                                 # not next to the hand = background
+            d = math.hypot(cx - ctx["center"][0], cy - ctx["center"][1]) / palm
+            if d > 0.9:
+                continue                                 # not inside the grasp aperture
+            weight = 1.0 - 0.5 * min(1.0, d)
+        else:
+            d = math.hypot((cx - iw / 2) / (iw / 2), (cy - ih / 2) / (ih / 2)) / 1.414
+            weight = 1.0 - 0.5 * d
+
+        score = a * solidity * weight
+        if score > best_score:
+            best, best_score = (c, hull), score
+
+    if best is None:
+        return None
+    c, hull = best
+
+    if ctx is not None:
+        circle = _fit_free_arc(c, hull, dist_hand, ctx["palm"])
+        if circle is not None:
+            cx, cy, r = circle
+            poly = cv2.ellipse2Poly((int(round(cx)), int(round(cy))), (int(round(r)), int(round(r))), 0, 0, 360, 5)
+            return poly.reshape(-1, 1, 2).astype(np.int32), True
+    return hull, False
+
+
+def _auto_segment(roi, free, inner, inner_area, inner_hw, hand_mask, ctx):
+    """
+    No reference needed. Looks at three colour cues (saturation, chroma, lightness)
+    measured against the median of the box border, splits each with Otsu, and keeps
+    the cue that separates object from background best.
+    """
+    blur = cv2.GaussianBlur(roi, (7, 7), 0)
+    lab = cv2.cvtColor(blur, cv2.COLOR_BGR2LAB).astype(np.float32)
+    hsv = cv2.cvtColor(blur, cv2.COLOR_BGR2HSV)
+    ring = (~inner) & free
+    use = inner & free
+    if ring.sum() < 200 or use.sum() < 500:
+        return None
+
+    chroma = lab[..., 1:3]
+    bg_chroma = np.median(chroma[ring], axis=0)
+    cues = (
+        hsv[..., 1].astype(np.float32),                                   # saturation
+        np.linalg.norm(chroma - bg_chroma, axis=2) * 3.0,                  # colour difference
+        np.abs(lab[..., 0] - float(np.median(lab[..., 0][ring]))),         # lightness difference
+    )
+
+    best, best_score = None, 0.0
+    for ch in cues:
+        c8 = np.clip(ch, 0, 255).astype(np.uint8)
+        vals = c8[use]
+        thr, _ = cv2.threshold(vals.reshape(-1, 1), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        lo, hi = vals[vals <= thr], vals[vals > thr]
+        if lo.size < 50 or hi.size < 50:
+            continue
+        sep = float(hi.mean() - lo.mean())
+        if sep < AUTO_MIN_SEP:                                              # nothing clearly different = empty box
+            continue
+        res = _best_blob((c8 > thr) & use, inner_area, inner_hw, hand_mask, ctx)
+        if res is None:
+            continue
+        score = sep * cv2.contourArea(res[0])
+        if score > best_score:
+            best, best_score = res, score
+    return best
+
+
+def segment_box(roi, hand_mask, ctx=None):
+    """(contour in ROI coordinates, completed) for the object inside the box, or None."""
+    h, w = roi.shape[:2]
+    m = BOX_RING_PX
+    if h <= 4 * m or w <= 4 * m:
+        return None
+
+    inner = np.zeros((h, w), bool)
+    inner[m:h - m, m:w - m] = True
+    free = hand_mask == 0
+    inner_area = (h - 2 * m) * (w - 2 * m)
+    inner_hw = (h - 2 * m, w - 2 * m)
+
+    # 1) empty-box reference saved with R (most accurate)
+    if box_ref_lab is not None and box_ref_lab.shape[:2] == (h, w):
+        lab = cv2.cvtColor(cv2.GaussianBlur(roi, (5, 5), 0), cv2.COLOR_BGR2LAB).astype(np.float32)
+        dist = np.linalg.norm((lab - box_ref_lab) * _LAB_WEIGHT, axis=2)
+        cand = dist > BOX_REF_THRESH
+        if cand[inner].mean() < 0.85:           # whole box changed = lighting drift, fall back below
+            return _best_blob(cand & inner & free, inner_area, inner_hw, hand_mask, ctx)
+
+    # 2) fully automatic (default)
+    return _auto_segment(roi, free, inner, inner_area, inner_hw, hand_mask, ctx)
+
+
+def detect_object(frame, hand_norm):
+    """
+    Looks ONLY inside the 5 x 7 cm box. Everything outside the box is ignored.
+    Returns {"contour" (full-frame coords), "width_px", "occluded", "completed"} or None.
+    """
+    x1, y1, x2, y2 = box_rect()
+    roi = frame[y1:y2, x1:x2]
+    h, w = roi.shape[:2]
+
+    hand_mask = np.zeros((h, w), np.uint8)
+    ctx = None
+    if hand_norm is not None:
+        hand_mask, palm = hand_bone_mask(hand_norm, x1, y1, w, h)
+        hand_mask = cv2.dilate(hand_mask, np.ones((7, 7), np.uint8))
+        tips = np.array([[hand_norm[i][0] * FRAME_W - x1, hand_norm[i][1] * FRAME_H - y1] for i in (4, 8, 12, 16, 20)])
+        center = 0.5 * (tips[0] + tips[1:].mean(axis=0))          # middle of the grasp aperture (thumb <-> fingers)
+        ctx = {"palm": palm, "center": center}
+
+    result = segment_box(roi, hand_mask, ctx)
+    if result is None:
+        return None
+    contour, completed = result
+
+    (_, _), (rw, rh), _ = cv2.minAreaRect(contour)
+    bx, by, bw, bh = cv2.boundingRect(contour)
+    covered = float(hand_mask[by:by + bh, bx:bx + bw].mean()) / 255.0
+
+    return {"contour": contour + np.array([x1, y1], np.int32),
+            "width_px": float(min(rw, rh)),
+            "occluded": covered > 0.25,
+            "completed": completed}
+
+
+def draw_object_box(frame, found):
+    """The 5 x 7 cm box: corner brackets + label."""
+    x1, y1, x2, y2 = box_rect()
+    color = BOX_COLOR_FOUND if found else BOX_COLOR
+    cv2.rectangle(frame, (x1, y1), (x2, y2), color, 1, cv2.LINE_AA)
+    arm = 22
+    for (cx, cy, dx, dy) in ((x1, y1, 1, 1), (x2, y1, -1, 1), (x1, y2, 1, -1), (x2, y2, -1, -1)):
+        cv2.line(frame, (cx, cy), (cx + dx * arm, cy), color, 3, cv2.LINE_AA)
+        cv2.line(frame, (cx, cy), (cx, cy + dy * arm), color, 3, cv2.LINE_AA)
+
+    w_cm, h_cm = (BOX_H_CM, BOX_W_CM) if box_landscape else (BOX_W_CM, BOX_H_CM)
+    cv2.putText(frame, f"OBJECT BOX {w_cm:g} x {h_cm:g} cm", (x1, y1 - 8),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1, cv2.LINE_AA)
+    cv2.putText(frame, f"BG: {'EMPTY-BOX REF' if box_ref is not None else 'AUTO'}", (x1, y2 + 18),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.40, color, 1, cv2.LINE_AA)
+    if not found:
+        text = "PLACE OBJECT HERE"
+        (tw, _), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
+        cv2.putText(frame, text, ((x1 + x2 - tw) // 2, y2 - 14),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1, cv2.LINE_AA)
+
+
+def update_object(frame, hand_norm, now=None):
+    """Detect the object inside the box, outline its perimeter in magenta, and set the object size from it."""
+    global detected_object, object_cm_smooth, current_object_size_cm
+    global obj_latched, obj_latched_time, obj_streak
+    if not OBJECT_DETECTION:
+        return
+    now = time.time() if now is None else now
+
+    obj = detect_object(frame, hand_norm)
+    fresh = False
+    if obj is not None:
+        obj_streak += 1
+        if obj_streak >= OBJECT_CONFIRM_FRAMES:
+            obj_latched, obj_latched_time, fresh = obj, now, True
+    else:
+        obj_streak = 0
+
+    shown = None
+    if obj_latched is not None:
+        hold = OBJECT_HOLD_SEC if hand_norm is not None else 0.4
+        if fresh or now - obj_latched_time < hold:
+            shown = obj_latched
+        else:
+            obj_latched = None
+
+    detected_object = shown
+    draw_object_box(frame, shown is not None)
+    if shown is None:
+        return
+
+    cv2.drawContours(frame, [shown["contour"]], -1, OBJECT_COLOR, 4, cv2.LINE_AA)
+    x, y, _, _ = cv2.boundingRect(shown["contour"])
+    cv2.putText(frame, "OBJECT", (x, max(95, y - 8)),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.55, OBJECT_COLOR, 2, cv2.LINE_AA)
+
+    # automatic size: measured in real cm from the box scale (not while the hand covers the object)
+    if auto_object_size and fresh and (not shown["occluded"] or shown["completed"]) and hand_norm is not None:
+        # the hand's own palm (wrist -> middle knuckle) is the ruler, so no manual size and no box calibration is needed
+        palm_px = math.hypot((hand_norm[0][0] - hand_norm[9][0]) * FRAME_W,
+                             (hand_norm[0][1] - hand_norm[9][1]) * FRAME_H)
+        if palm_px < 20:
+            return
+        cm = min(PALM_LENGTH_CM * MAX_OBJECT_RATIO, max(1.0, shown["width_px"] / palm_px * PALM_LENGTH_CM))
+        first = object_cm_smooth is None
+        object_cm_smooth = cm if first else 0.85 * object_cm_smooth + 0.15 * cm
+        if first or abs(object_cm_smooth - current_object_size_cm) >= 0.6:
+            new_size = round(object_cm_smooth * 2) / 2.0           # 0.5 cm steps = no jitter
+            if new_size != current_object_size_cm:
+                current_object_size_cm = new_size
+                invalidate_assist_target()
+
+
+# ============================================================
+# MACHINE LEARNING: learn from successful / failed grasps
+# ============================================================
+
+HISTORY_HEADER = ["thumb", "index", "middle", "ring", "pinky", "object_ratio", "label", "source"]
+
+
+def history_append(angles, label, source):
+    new_file = not os.path.exists(HISTORY_CSV)
+    with open(HISTORY_CSV, "a", newline="") as f:
+        writer = csv.writer(f)
+        if new_file:
+            writer.writerow(HISTORY_HEADER)
+        writer.writerow([round(float(a), 2) for a in angles]
+                        + [round(current_object_size_cm / PALM_LENGTH_CM, 3),
+                           1 if label == "YES" else 0, source])
+
+
+class GraspModel:
+    """
+    Random forest: (5 finger angles + object/palm ratio) -> will this grasp hold?
+    refine() takes the geometric ideal and returns the SMALLEST correction the
+    model predicts will succeed, so corrections improve as data grows.
+    """
+
+    def __init__(self):
+        self.clf = None
+        self.n = 0
+        self.pos = 1
+
+    def train(self):
+        if RandomForestClassifier is None or not os.path.exists(HISTORY_CSV):
+            return
+        X, y, w = [], [], []
+        with open(HISTORY_CSV, newline="") as f:
+            for row in csv.DictReader(f):
+                try:
+                    X.append([float(row[k]) for k in HISTORY_HEADER[:6]])
+                    y.append(int(row["label"]))
+                    w.append(USER_WEIGHT if row["source"] == "user" else MOTOR_WEIGHT if row["source"] == "motor" else 1.0)
+                except (ValueError, KeyError, TypeError):
+                    continue
+        self.n = len(y)
+        if self.n < ML_MIN_SAMPLES or len(set(y)) < 2:
+            self.clf = None
+            return
+        clf = RandomForestClassifier(n_estimators=100, min_samples_leaf=3, random_state=0)
+        clf.fit(X, y, sample_weight=w)
+        self.clf = clf
+        self.pos = list(clf.classes_).index(1)
+
+    def status(self):
+        if RandomForestClassifier is None:
+            return "OFF (install scikit-learn)"
+        if self.clf is None:
+            return f"LEARNING {self.n}/{ML_MIN_SAMPLES}"
+        return f"ACTIVE ({self.n} samples)"
+
+    def refine(self, real, geo, ratio):
+        """Returns (final_ideal_angles, success_probability or None, source)."""
+        if self.clf is None:
+            return geo, None, "geometric"
+        rng = np.random.default_rng(0)
+        scales = rng.uniform(0.6, 1.4, (300, 5))
+        cand = np.vstack([geo, np.clip(real + (geo - real) * scales, 20.0, 180.0)])
+        feats = np.column_stack([cand, np.full(len(cand), ratio)])
+        prob = self.clf.predict_proba(feats)[:, self.pos]
+        cost = np.linalg.norm(cand - real, axis=1)
+        good = prob >= ML_TARGET_PROB
+        i = int(np.argmin(np.where(good, cost, np.inf))) if good.any() else int(np.argmax(prob))
+        return cand[i], float(prob[i]), "ML"
+
+
+grasp_model = GraspModel()
+
+
+def clear_preview():
+    global preview_real, preview_final, preview_p
+    preview_real = preview_final = preview_p = None
+
+
+def update_preview(landmarks, now):
+    """Ideal angle per finger for THIS object, and the correction needed (real - ideal)."""
+    global preview_real, preview_final, preview_p, preview_src, last_preview_time
+    if now - last_preview_time < PREVIEW_INTERVAL:
+        return
+    last_preview_time = now
+    if assist_goal_angles is not None:           # a correction is running: show ITS target, do not recalculate
+        preview_real = np.array(get_finger_angles(landmarks))
+        preview_final = assist_goal_angles
+        return
+
+    real = np.array(get_finger_angles(landmarks))
+    level, _ = ideal_target_level(landmarks)
+    geo = np.array(get_finger_angles(lm_from_px(assist_points(lm_to_px(landmarks), level))))
+    final, prob, source = grasp_model.refine(real, geo, current_object_size_cm / PALM_LENGTH_CM)
+    preview_real, preview_final, preview_p, preview_src = real, final, prob, source
+
+
+def write_correction_row():
+    global corr_row
+    if corrections_sheet is None or preview_final is None:
+        return
+    ws = corrections_sheet
+    ws.write(corr_row, 0, current_object)
+    ws.write_number(corr_row, 1, current_object_size_cm, number_format)
+    ws.write_number(corr_row, 2, current_object_size_cm / PALM_LENGTH_CM, number_format)
+    for i in range(5):
+        ws.write_number(corr_row, 3 + i, float(preview_real[i]), number_format)
+        ws.write_number(corr_row, 8 + i, float(preview_final[i]), number_format)
+        ws.write_number(corr_row, 13 + i, float(preview_real[i] - preview_final[i]), number_format)
+    if preview_p is not None:
+        ws.write_number(corr_row, 18, preview_p, number_format)
+    ws.write(corr_row, 19, preview_src)
+    corr_row += 1
+
+
+def record_feedback(success):
+    """Y = this pose really held the object, N = it did not. Saved to Excel and used to retrain."""
+    global fb_row
+    if last_real_angles is None or feedback_sheet is None:
+        print("Feedback needs the hand to be detected.")
+        return
+    label = "YES" if success else "NO"
+    ws = feedback_sheet
+    ws.write(fb_row, 0, current_object)
+    ws.write_number(fb_row, 1, current_object_size_cm, number_format)
+    for i in range(5):
+        ws.write_number(fb_row, 2 + i, float(last_real_angles[i]), number_format)
+        if preview_final is not None:
+            ws.write_number(fb_row, 7 + i, float(last_real_angles[i] - preview_final[i]), number_format)
+    ws.write(fb_row, 12, label)
+    fb_row += 1
+    history_append(last_real_angles, label, "user")
+    grasp_model.train()
+    print(f"FEEDBACK | {current_object} | grasp {'HELD' if success else 'FAILED'} | ML: {grasp_model.status()}")
+
+
+# ============================================================
+# BLUETOOTH MOTORS (HC-05 / HC-06 over a serial port)
+# ============================================================
+# Sends  <thumb,index,middle,ring,pinky>\n  with servo angles 0-180
+# (0 = finger open, 180 = finger fully bent). Arduino side: read until '>'.
+
+class MotorLink:
+    """Arduino serial link using MOVE,finger,angle\n and ACK/DONE replies."""
+    def __init__(self):
+        self.ser = None
+        self.enabled = False
+        self.last_sent = None
+        self.last_send = 0.0
+
+    def connect(self, port):
+        if serial is None:
+            print("pyserial is not installed. Run: py -m pip install pyserial")
+            return False
+        try:
+            self.ser = serial.Serial(port, MOTOR_BAUD, timeout=2.0, write_timeout=2.0)
+            time.sleep(2.0)  # Arduino resets when the serial port opens
+            self.ser.reset_input_buffer()
+            self.enabled = True
+            print(f"Arduino connected on {port} at {MOTOR_BAUD} baud")
+            return True
+        except Exception as exc:
+            print(f"Could not open {port}: {exc}")
+            self.enabled = False
+            return False
+
+    def state(self):
+        return "ON" if self.enabled and self.ser else "OFF"
+
+    def toggle(self):
+        # B is an intentional motor enable/disable interlock.
+        self.enabled = not self.enabled
+        print("Motor commands:", self.state())
+
+    @staticmethod
+    def angle_to_servo(vision_angle, servo_min, servo_max):
+        # MediaPipe angle near 180 = straight/open -> minimum servo angle.
+        # Smaller MediaPipe angle = more bent -> larger servo angle.
+        a = float(np.clip(vision_angle, 0.0, 180.0))
+        value = servo_min + ((180.0 - a) / 180.0) * (servo_max - servo_min)
+        return int(round(np.clip(value, servo_min, servo_max)))
+
+    def send_targets(self, five_angles, force=False):
+        """five_angles are [thumb,index,middle,ring,pinky] vision angles.
+        Thumb is camera-only; the four actuated fingers are sent sequentially.
+        """
+        if not self.enabled or self.ser is None:
+            return False
+        signature = tuple(round(float(v), 1) for v in five_angles[1:5])
+        if not force and self.last_sent is not None and all(abs(a-b) < 2.0 for a,b in zip(signature,self.last_sent)):
+            return True
+        for i, (name, channel, lo, hi) in enumerate(ARDUINO_FINGERS, start=1):
+            servo_angle = self.angle_to_servo(five_angles[i], lo, hi)
+            command = f"MOVE,{name},{servo_angle}\n"
+            try:
+                self.ser.write(command.encode("ascii"))
+                self.ser.flush()
+                deadline = time.time() + 4.0
+                got_done = False
+                while time.time() < deadline:
+                    line = self.ser.readline().decode(errors="ignore").strip()
+                    if not line:
+                        continue
+                    print("Arduino:", line)
+                    if line.startswith("ERROR"):
+                        raise RuntimeError(line)
+                    if line.startswith("DONE,") and name in line:
+                        got_done = True
+                        break
+                if not got_done:
+                    raise TimeoutError(f"No DONE response for {name}; received no completion confirmation")
+            except Exception as exc:
+                print(f"Motor command failed ({name}): {exc}")
+                self.enabled = False
+                return False
+        self.last_sent = signature
+        self.last_send = time.time()
+        return True
+
+    def close(self):
+        if self.ser:
+            try:
+                self.ser.close()
+            except Exception:
+                pass
+
+
+motors = MotorLink()
+
+
+def drive_motors(real_angles):
+    """Send the current dataset/ML target only when it materially changes."""
+    if assist_goal_angles is None or assist_exhausted:
+        return
+    motors.send_targets(assist_goal_angles)
+
+
+# ============================================================
+# DRAWING
+# ============================================================
+
+def rounded_rectangle(image, top_left, bottom_right, radius, color, thickness=-1):
+    x1, y1 = top_left
+    x2, y2 = bottom_right
+
+    cv2.rectangle(image, (x1 + radius, y1), (x2 - radius, y2), color, thickness)
+    cv2.rectangle(image, (x1, y1 + radius), (x2, y2 - radius), color, thickness)
+    cv2.circle(image, (x1 + radius, y1 + radius), radius, color, thickness)
+    cv2.circle(image, (x2 - radius, y1 + radius), radius, color, thickness)
+    cv2.circle(image, (x1 + radius, y2 - radius), radius, color, thickness)
+    cv2.circle(image, (x2 - radius, y2 - radius), radius, color, thickness)
+
+
+HAND_CONNECTIONS = [
+    (0, 1), (1, 2), (2, 3), (3, 4),
+    (0, 5), (5, 6), (6, 7), (7, 8),
+    (5, 9), (9, 10), (10, 11), (11, 12),
+    (9, 13), (13, 14), (14, 15), (15, 16),
+    (13, 17), (17, 18), (18, 19), (19, 20),
+    (0, 5), (5, 9), (9, 13), (13, 17)
+]
+
+
+def draw_hand(frame, points_norm, color=(90, 220, 255), thickness=3):
+    """points_norm: list of (x, y, z) normalized landmarks."""
+    height, width, _ = frame.shape
+    points = [(int(p[0] * width), int(p[1] * height)) for p in points_norm]
+
+    for start, end in HAND_CONNECTIONS:
+        cv2.line(frame, points[start], points[end], color, thickness, cv2.LINE_AA)
+
+    for point in points:
+        cv2.circle(frame, point, 5, (255, 255, 255), -1, cv2.LINE_AA)
+        cv2.circle(frame, point, 3, color, -1, cv2.LINE_AA)
+
+
+# Angle reference visualization: A-B-C, angle measured at B
+ANGLE_REFERENCE_INFO = [
+    ("THUMB", 1, 2, 4, (90, 190, 255)),
+    ("INDEX", 5, 6, 8, (120, 230, 190)),
+    ("MIDDLE", 9, 10, 12, (190, 155, 255)),
+    ("RING", 13, 14, 16, (255, 145, 195)),
+    ("PINKY", 17, 18, 20, (130, 195, 255)),
+]
+
+
+def draw_angle_reference(frame, points_norm):
+    height, width, _ = frame.shape
+
+    points = [(int(p[0] * width), int(p[1] * height)) for p in points_norm]
+    calculated_angles = get_finger_angles(lm_from_list(points_norm))
+
+    for angle_index, (finger_name, a, b, c, color) in enumerate(ANGLE_REFERENCE_INFO):
+        pa, pb, pc = points[a], points[b], points[c]
+
+        cv2.line(frame, pa, pb, color, 5, cv2.LINE_AA)
+        cv2.line(frame, pb, pc, color, 5, cv2.LINE_AA)
+
+        ax, ay = pa[0] - pb[0], pa[1] - pb[1]
+        cx, cy = pc[0] - pb[0], pc[1] - pb[1]
+
+        ray_a = math.degrees(math.atan2(ay, ax))
+        ray_c = math.degrees(math.atan2(cy, cx))
+        delta = (ray_c - ray_a + 180.0) % 360.0 - 180.0
+
+        bone_a = math.hypot(ax, ay)
+        bone_c = math.hypot(cx, cy)
+        arc_radius = int(max(14, min(32, min(bone_a, bone_c) * 0.28)))
+
+        arc_points = []
+        steps = 28
+        for step in range(steps + 1):
+            t = step / steps
+            theta = math.radians(ray_a + delta * t)
+            arc_points.append((
+                int(pb[0] + arc_radius * math.cos(theta)),
+                int(pb[1] + arc_radius * math.sin(theta))
+            ))
+
+        cv2.polylines(frame, [np.array(arc_points, dtype=np.int32)], False, color, 4, cv2.LINE_AA)
+
+        cv2.circle(frame, pb, 11, (255, 255, 255), -1, cv2.LINE_AA)
+        cv2.circle(frame, pb, 7, color, -1, cv2.LINE_AA)
+
+        label_x = min(max(pb[0] + 10, 5), width - 80)
+        label_y = min(max(pb[1] - 10, 20), height - 5)
+        cv2.putText(frame, f"REF {b}", (label_x, label_y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.38, color, 1, cv2.LINE_AA)
+
+        mid_ray = math.radians(ray_a + delta * 0.5)
+        angle_label_x = int(pb[0] + (arc_radius + 18) * math.cos(mid_ray))
+        angle_label_y = int(pb[1] + (arc_radius + 18) * math.sin(mid_ray))
+
+        angle_text = f"{calculated_angles[angle_index]:.1f} deg"
+        angle_label_x = min(max(angle_label_x, 8), width - 105)
+        angle_label_y = min(max(angle_label_y, 20), height - 8)
+
+        (tw, th), _ = cv2.getTextSize(angle_text, cv2.FONT_HERSHEY_SIMPLEX, 0.36, 1)
+        cv2.rectangle(frame,
+                      (angle_label_x - 4, angle_label_y - th - 4),
+                      (angle_label_x + tw + 4, angle_label_y + 4),
+                      (18, 25, 35), -1)
+        cv2.putText(frame, angle_text, (angle_label_x, angle_label_y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.36, color, 1, cv2.LINE_AA)
+
+    legend = frame.copy()
+    cv2.rectangle(legend, (20, 88), (310, 270), (20, 28, 40), -1)
+    frame = cv2.addWeighted(legend, 0.82, frame, 0.18, 0)
+
+    cv2.putText(frame, "EXCEL ANGLE REFERENCE", (38, 115),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.55, (120, 230, 210), 2, cv2.LINE_AA)
+    cv2.putText(frame, "COLORED LINES = angle segments", (38, 140),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.40, (225, 232, 240), 1, cv2.LINE_AA)
+    cv2.putText(frame, "ARC = measured angle at REF point", (38, 160),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.40, (175, 195, 205), 1, cv2.LINE_AA)
+    cv2.putText(frame, "REF = vertex of A-B-C", (38, 180),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.40, (175, 195, 205), 1, cv2.LINE_AA)
+
+    y = 207
+    for finger_name, a, b, c, color in ANGLE_REFERENCE_INFO:
+        cv2.circle(frame, (40, y - 5), 5, color, -1, cv2.LINE_AA)
+        cv2.putText(frame, f"{finger_name:<6} {a} -> {b} -> {c}", (55, y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.39, (240, 244, 248), 1, cv2.LINE_AA)
+        y += 13
+
+    return frame
+
+
+def apply_frontend_color_accent(frame):
+    height, width, _ = frame.shape
+
+    overlay = frame.copy()
+    cv2.rectangle(overlay, (850, 0), (width, 5), (120, 230, 205), -1)
+    cv2.rectangle(overlay, (850, 72), (855, height - 48), (100, 210, 190), -1)
+    cv2.rectangle(overlay, (855, 72), (860, height - 48), (175, 145, 245), -1)
+
+    tint = frame.copy()
+    cv2.rectangle(tint, (860, 72), (width, height - 48), (30, 48, 65), -1)
+
+    frame = cv2.addWeighted(tint, 0.10, frame, 0.90, 0)
+    frame = cv2.addWeighted(overlay, 0.55, frame, 0.45, 0)
+    return frame
+
+
+def draw_frontend(frame, real_angles, ideal_angles, info, message, hand_detected):
+
+    height, width, _ = frame.shape
+
+    overlay = frame.copy()
+    cv2.rectangle(overlay, (850, 0), (width, height), (18, 22, 30), -1)
+    frame = cv2.addWeighted(overlay, 0.94, frame, 0.06, 0)
+
+    # Header
+    cv2.rectangle(frame, (0, 0), (width, 72), (15, 18, 25), -1)
+    cv2.putText(frame, "GRASP AI", (30, 45),
+                cv2.FONT_HERSHEY_SIMPLEX, 1.15, (255, 255, 255), 2, cv2.LINE_AA)
+    cv2.putText(frame, "PROSTHETIC GRASP DATASET", (190, 43),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.55, (150, 160, 175), 1, cv2.LINE_AA)
+
+    # Status pill
+    if message.startswith(("IDEAL", "STILL", "CANNOT", "MOTOR", "ML ", "CORRECTION", "HAND OPEN")):
+        pill_color, text_color = (30, 60, 95), (60, 190, 255)
+    elif message.startswith("GRASPED"):
+        pill_color, text_color = (35, 70, 45), (100, 230, 140)
+    else:
+        pill_color, text_color = (30, 36, 46), (230, 235, 240)
+
+    rounded_rectangle(frame, (535, 85), (845, 127), 12, pill_color, -1)
+    cv2.putText(frame, message, (548, 112),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.45, text_color, 1, cv2.LINE_AA)
+
+    # Object
+    cv2.putText(frame, "CURRENT OBJECT", (885, 105),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.45, (140, 150, 165), 1, cv2.LINE_AA)
+    cv2.putText(frame, f"SIZE {current_object_size_cm:.1f} cm {'AUTO' if auto_object_size else 'MANUAL'}", (1070, 105),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.45, (120, 230, 210), 1, cv2.LINE_AA)
+    cv2.putText(frame, current_object.upper(), (885, 140),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.95, (255, 255, 255), 2, cv2.LINE_AA)
+
+    # Grasp status (of the REAL arm)
+    if info["is_grasp"]:
+        status_text, status_color = "GRASP: YES", (90, 220, 130)
+    else:
+        status_text, status_color = "GRASP: NO", (90, 150, 255)
+
+    rounded_rectangle(frame, (875, 170), (1235, 250), 15, (30, 36, 46), -1)
+    cv2.putText(frame, status_text, (900, 220),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.95, status_color, 2, cv2.LINE_AA)
+
+    # Finger angles: real arm, and the ideal pose when it is being shown
+    cv2.putText(frame, "FINGER ANGLES", (885, 290),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.55, (140, 150, 165), 1, cv2.LINE_AA)
+    cv2.putText(frame, "REAL", (1000, 290),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.42, (110, 190, 255), 1, cv2.LINE_AA)
+    cv2.putText(frame, "IDEAL", (1075, 290),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.42, (110, 230, 150), 1, cv2.LINE_AA)
+    cv2.putText(frame, "BEND +", (1165, 290),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.42, (60, 190, 255), 1, cv2.LINE_AA)
+
+    finger_names = ["THUMB", "INDEX", "MIDDLE", "RING", "PINKY"]
+    y_positions = [330, 370, 410, 450, 490]
+
+    for i, (name, y) in enumerate(zip(finger_names, y_positions)):
+        bent_color = (100, 225, 140) if info["flags"][i] else (110, 140, 255)
+        cv2.putText(frame, name, (885, y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.48, (200, 205, 215), 1, cv2.LINE_AA)
+        cv2.putText(frame, f"{real_angles[i]:6.1f}", (985, y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.50, bent_color, 1, cv2.LINE_AA)
+        if preview_final is not None:
+            cv2.putText(frame, f"{preview_final[i]:6.1f}", (1065, y),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.50, (110, 230, 150), 1, cv2.LINE_AA)
+            need = float(real_angles[i] - preview_final[i])
+            need_color = (110, 230, 150) if abs(need) < 3 else (60, 190, 255)
+            cv2.putText(frame, f"{need:+5.0f}", (1170, y),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.50, need_color, 1, cv2.LINE_AA)
+        else:
+            cv2.putText(frame, f"< {finger_thresholds[i]:.0f}", (1075, y),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.42, (120, 130, 145), 1, cv2.LINE_AA)
+
+    ratio_pct = current_object_size_cm / PALM_LENGTH_CM * 100
+    touch_txt = "-" if info.get("touch") is None else str(info["touch"])
+    cv2.putText(frame, f"THUMB {'BENT' if info['flags'][0] else 'STRAIGHT'}  DIGITS {info['bent']}/5  TOUCH {touch_txt}/5", (885, 516),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.45, (180, 190, 205), 1, cv2.LINE_AA)
+    cv2.putText(frame, f"object = {ratio_pct:.0f}% of palm length   FIT {info['ratio']:.2f}x", (885, 538),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.40, (140, 150, 165), 1, cv2.LINE_AA)
+
+    # Statistics
+    rounded_rectangle(frame, (875, 550), (1235, 645), 12, (28, 34, 43), -1)
+    cv2.putText(frame, f"YES   {yes_count}", (895, 585),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.55, (100, 225, 140), 2, cv2.LINE_AA)
+    cv2.putText(frame, f"NO    {no_count}", (1050, 585),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.55, (100, 160, 255), 2, cv2.LINE_AA)
+    cv2.putText(frame, f"TOTAL {yes_count + no_count}", (895, 620),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.50, (220, 225, 235), 1, cv2.LINE_AA)
+
+    # Bottom bar
+    cv2.rectangle(frame, (0, height - 55), (width, height), (15, 18, 25), -1)
+    cv2.putText(frame, "X  NEXT OBJECT", (30, height - 20),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.50, (220, 225, 235), 1, cv2.LINE_AA)
+    cv2.putText(frame, "ESC  SAVE & EXIT", (220, height - 20),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.50, (220, 225, 235), 1, cv2.LINE_AA)
+    cv2.putText(frame, "BENT DIGITS + TIPS TOUCHING OBJECT = GRASP", (430, height - 20),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.50, (150, 160, 175), 1, cv2.LINE_AA)
+
+    cv2.putText(frame, f"ML: {grasp_model.status()}", (560, 43),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.45, (120, 230, 210), 1, cv2.LINE_AA)
+    cv2.putText(frame, f"D AUTO-SIZE   B MOTORS ({motors.state()})   Y / N = GRASP HELD / FAILED",
+                (30, height - 41), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (150, 160, 175), 1, cv2.LINE_AA)
+    cv2.putText(frame, "R = EMPTY BOX REF   T = TURN BOX   [ ] = BOX SCALE",
+                (480, height - 41), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (120, 230, 210), 1, cv2.LINE_AA)
+    cv2.putText(frame, "O = CAL OPEN   G = CAL GRASP", (885, height - 20),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.45, (120, 230, 210), 1, cv2.LINE_AA)
+    flip_text = "ON" if assist_flip else "OFF"
+    cv2.putText(frame, f"+/- SIZE  A = IDEAL NOW  F = FLIP ({flip_text})", (885, height - 40),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.40, (120, 230, 210), 1, cv2.LINE_AA)
+    if calib_message:
+        cv2.putText(frame, calib_message, (885, height - 70),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.42, (120, 230, 210), 1, cv2.LINE_AA)
+
+    if not hand_detected:
+        cv2.putText(frame, "PLACE PROSTHETIC IN VIEW", (230, 330),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, (230, 230, 230), 2, cv2.LINE_AA)
+
+    return frame
+
+
+# ============================================================
+# MAIN LOOP
+# ============================================================
+
+def load_object_angle_targets():
+    """Read the preprocessed Object_Targets sheet. Uses the five angle columns."""
+    if not os.path.isfile(TARGET_DATASET_FILE):
+        raise FileNotFoundError(
+            f"Missing {TARGET_DATASET_FILE}. Put cleaned_grasp_dataset.xlsx beside this script."
+        )
+    df = pd.read_excel(TARGET_DATASET_FILE, sheet_name="Object_Targets")
+    required = ["object_type", "thumb_angle", "index_angle", "middle_angle", "ring_angle", "pinky_angle"]
+    missing = [c for c in required if c not in df.columns]
+    if missing:
+        raise ValueError(f"Object_Targets sheet is missing columns: {missing}")
+    targets = {}
+    for _, row in df.iterrows():
+        name = str(row["object_type"]).strip().lower()
+        vals = [float(row[c]) for c in required[1:]]
+        if name and all(np.isfinite(vals)):
+            targets[name] = tuple(vals)
+    if not targets:
+        raise ValueError("No valid object angle targets were found in Object_Targets.")
+    return targets
+
+
+def countdown_and_send_initial_targets(targets):
+    """Live 10-second camera countdown; ESC cancels before any servo moves."""
+    global assist_goal_angles, assist_last_move, assist_goal_time, assist_round, initial_grasp_active
+    start = time.monotonic()
+    while True:
+        ok, frame = camera.read()
+        if not ok:
+            print("Camera lost during countdown; no motor command sent.")
+            return False
+        frame = cv2.flip(frame, 1)
+        frame = cv2.resize(frame, (FRAME_W, FRAME_H))
+        remaining = max(0, COUNTDOWN_SECONDS - int(time.monotonic() - start))
+        shade = frame.copy()
+        cv2.rectangle(shade, (0, 0), (FRAME_W, 115), (20, 18, 24), -1)
+        cv2.addWeighted(shade, 0.72, frame, 0.28, 0, frame)
+        cv2.putText(frame, "DATASET GRASP - POSITION OBJECT AND HAND", (30, 42),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.85, (245,245,245), 2, cv2.LINE_AA)
+        cv2.putText(frame, f"AUTOMATIC GRASP IN {remaining} SECONDS", (30, 88),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.9, (90,230,140), 2, cv2.LINE_AA)
+        cv2.putText(frame, "ESC = CANCEL", (FRAME_W-220, 88),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (80,190,255), 2, cv2.LINE_AA)
+        cv2.imshow("GRASP AI - Dataset Collector", frame)
+        if (cv2.waitKey(1) & 0xFF) == 27:
+            print("Countdown cancelled. Motors were not commanded.")
+            return False
+        if time.monotonic() - start >= COUNTDOWN_SECONDS:
+            break
+    if not motors.enabled or motors.ser is None:
+        print("MOTORS ARE OFF. Press B in the main window to enable, then press A to request grasp assistance.")
+        return False
+    assist_goal_angles = np.array(targets, dtype=float)
+    initial_grasp_active = True
+    assist_last_move = time.time()
+    assist_goal_time = assist_last_move
+    assist_round = 0
+    motors.last_sent = None
+    print("Sending initial dataset grasp targets:", [round(v,1) for v in targets])
+    if not motors.send_targets(targets, force=True):
+        print("Initial grasp command failed; stopping automatic sequence.")
+        assist_goal_angles = None
+        return False
+    print("Initial dataset grasp movement completed. Camera feedback is active.")
+    return True
+
+
+def run_collection():
+    global running, smoothed_landmarks, hand_label, last_save_time
+    global current_object_size_cm, assist_flip, force_assist
+    global last_real_angles, auto_object_size, calib_message
+    global assist_goal_angles, assist_last_move
+
+    print()
+    print("=" * 65)
+    print("          GRASP AI - PROSTHETIC DATASET COLLECTOR")
+    print("=" * 65)
+    print()
+    print("Excel output:")
+    print(EXCEL_FILE)
+    print("Object target workbook:", TARGET_DATASET_FILE)
+    object_targets = load_object_angle_targets()
+    print("Available dataset objects:", ", ".join(sorted(object_targets)))
+    port = input("Arduino COM port (e.g. COM6; blank = camera-only): ").strip()
+    if port:
+        motors.connect(port)
+    else:
+        print("Camera-only mode: no physical motor commands will be sent.")
+    print()
+    print("How it works:")
+    print(f"  - Grasp = {MIN_BENT_DIGITS}+ of the 5 digits bent AND the hand closed to the")
+    print("    object's size (YES), otherwise NO. Both are saved to 'Grasp Dataset'")
+    print("  - Object size is judged against a normal adult hand: it is scaled")
+    print("    by the palm length seen on screen")
+    print("  - Open hand (0 deg bend) = NO grasp, nothing is corrected.")
+    print("  - Motor bends -> the program WAITS until the motor stops. If the skeleton")
+    print("    still does not touch the object outline, the ML bends the green skeleton")
+    print("    to the corrected angles and sends them to the motor, then checks again")
+    print(f"    (up to {MAX_CORRECTION_ROUNDS} rounds). Saved to 'Ideal Grasp' / 'Corrections' sheets")
+    print()
+    print("Controls:  X = next object   ESC = finish and save")
+    print("           B = motor enable/disable; initial dataset grasp starts after 10-second countdown")
+    print("           A = request a fresh ML correction after the initial dataset movement")
+    print("           D = auto/manual object size   B = motors on/off")
+    print("           Y / N = tell the ML the grasp held / failed")
+    print("           + / - = object size   A = show ideal grasp now")
+    print("           F = flip curl direction if it bends backwards")
+    print("Calibrate: arm OPEN -> press O,  arm GRASPING object -> press G")
+    print("Object box: put the object inside the cyan 5 x 7 cm box (only the box is searched)")
+    print("           R = save EMPTY box as background (best accuracy, hand + object out of view)")
+    print("           T = turn box 7 x 5   [ / ] = resize box until it matches 5 x 7 cm on your table")
+    print("=" * 65)
+
+    last_frame_time = None
+
+    while running:
+
+        print()
+        object_name = input("Enter object name (or type DONE to finish): ").strip()
+
+        if object_name.upper() == "DONE":
+            break
+
+        if object_name == "":
+            print("Please enter an object name.")
+            continue
+        object_key = object_name.lower()
+        if object_key not in object_targets:
+            print("Object not found in Object_Targets. Choose one of:", ", ".join(sorted(object_targets)))
+            continue
+
+        size_cm = ask_object_size() if ASK_OBJECT_SIZE else DEFAULT_OBJECT_SIZE_CM
+        start_new_object(object_name, size_cm)
+        # Dataset values are the initial desired MediaPipe angles [thumb,index,middle,ring,pinky].
+        selected_targets = object_targets[object_key]
+        print("Dataset target angles:", [round(v, 2) for v in selected_targets])
+        if motors.enabled:
+            countdown_and_send_initial_targets(selected_targets)
+        else:
+            print("Enable motors with B once the camera window opens; then press A for ML correction.")
+        next_object = False
+
+        while running and not next_object:
+
+            success, frame = camera.read()
+
+            if not success:
+                print("Camera frame could not be read.")
+                break
+
+            frame = cv2.flip(frame, 1)
+
+            if frame.shape[1] != FRAME_W or frame.shape[0] != FRAME_H:
+                frame = cv2.resize(frame, (FRAME_W, FRAME_H))
+
+            clean_frame = frame.copy()          # untouched copy (used to save the empty-box reference)
+            rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            result = hands.process(rgb_frame)
+
+            now = time.time()
+            dt = 0.033 if last_frame_time is None else min(0.2, now - last_frame_time)
+            last_frame_time = now
+
+            hand_detected = False
+            real_angles = (0.0, 0.0, 0.0, 0.0, 0.0)
+            ideal_angles = None
+            info = {"is_grasp": False, "flags": [False] * 5, "bent": 0, "ratio": 0.0, "contact": 0.0,
+                    "touch": None, "contacts": None, "contact_ok": True, "open": False}
+            message = "WAITING FOR HAND"
+            landmarks = None
+
+            if result.multi_hand_landmarks:
+
+                hand_detected = True
+
+                if result.multi_handedness:
+                    hand_label = result.multi_handedness[0].classification[0].label
+                else:
+                    hand_label = None
+
+                smooth_hand_landmarks(result.multi_hand_landmarks[0].landmark)
+                landmarks = lm_from_list(smoothed_landmarks)
+
+                update_object(frame, smoothed_landmarks, now)          # object first: grasp rule uses its outline
+                real_angles = get_finger_angles(landmarks)
+                info = detect_grasp(landmarks, prev_flags=stabilizer.flags, prev_grasp=stabilizer.state)
+                info["raw_grasp"] = info["is_grasp"]
+                info["is_grasp"] = stabilizer.update(info["is_grasp"], info["flags"], now)   # debounced YES / NO
+                moving = frame_is_moving(landmarks)
+
+                # ---------------- automatic data collection ----------------
+                label = "YES" if info["is_grasp"] else "NO"
+
+                if has_pose_changed(landmarks) and now - last_save_time >= SAVE_INTERVAL:
+                    if can_save(label):
+                        save_sample(landmarks, label)
+                        last_save_time = now
+
+                # ---------------- object outline + ideal angles / correction ----------------
+                last_real_angles = real_angles
+                update_preview(landmarks, now)
+
+                # ---------------- ideal grasp (semi -> full) ----------------
+                ideal, assist_message = update_assist(landmarks, info, moving, now, dt)
+                drive_motors(real_angles)
+
+                draw_hand(frame, smoothed_landmarks, (90, 220, 255))
+
+                if ideal is not None:
+                    ideal_points = [(l.x, l.y, l.z) for l in ideal]
+                    draw_hand(frame, ideal_points, (110, 230, 150), 4)
+                    frame = draw_angle_reference(frame, ideal_points)
+                    ideal_angles = get_finger_angles(ideal)
+                    message = assist_message
+                else:
+                    frame = draw_angle_reference(frame, smoothed_landmarks)
+                    if assist_message:
+                        message = assist_message
+                    elif info["is_grasp"]:
+                        message = "GRASPED - SAVING SAMPLES"
+                    elif moving:
+                        message = "ARM MOVING"
+                    elif THUMB_REQUIRED and not info["flags"][0]:
+                        message = "THUMB NOT BENT - NO GRASP"
+                    else:
+                        message = "NOT GRASPED PROPERLY"
+
+            else:
+                smoothed_landmarks = None
+                reset_assist()
+                clear_preview()
+                stabilizer.reset()
+                update_object(frame, None, now)
+
+            frame = draw_frontend(frame, real_angles, ideal_angles, info, message, hand_detected)
+            frame = apply_frontend_color_accent(frame)
+
+            cv2.imshow("GRASP AI - Dataset Collector", frame)
+
+            key = cv2.waitKey(1) & 0xFF
+
+            if key == 27:
+                running = False
+                break
+
+            if key in (ord("x"), ord("X")):
+                next_object = True
+                break
+
+            if key in (ord("+"), ord("=")):
+                current_object_size_cm = round(current_object_size_cm + SIZE_STEP_CM, 2)
+                invalidate_assist_target()
+                print(f"Object size: {current_object_size_cm:.1f} cm")
+
+            if key in (ord("-"), ord("_")):
+                current_object_size_cm = max(1.0, round(current_object_size_cm - SIZE_STEP_CM, 2))
+                invalidate_assist_target()
+                print(f"Object size: {current_object_size_cm:.1f} cm")
+
+            if key in (ord("f"), ord("F")):
+                assist_flip = not assist_flip
+                invalidate_assist_target()
+                print("Curl direction flipped:", "ON" if assist_flip else "OFF")
+
+            if key in (ord("a"), ord("A")):
+                force_assist = True
+
+            if key in (ord("d"), ord("D")):
+                auto_object_size = not auto_object_size
+                print("Object size:", "AUTO from outline" if auto_object_size else "MANUAL (+/-)")
+
+            if key in (ord("b"), ord("B")):
+                motors.toggle()
+
+            if key in (ord("r"), ord("R")):
+                if landmarks is not None:
+                    calib_message = "REMOVE HAND + OBJECT, THEN PRESS R"
+                    print("Take the hand and the object out of view, then press R.")
+                else:
+                    capture_box_reference(clean_frame)
+
+            if key in (ord("t"), ord("T")):
+                rotate_box()
+
+            if key == ord("["):
+                scale_box(-2)
+
+            if key == ord("]"):
+                scale_box(+2)
+
+            if key in (ord("y"), ord("Y")):
+                record_feedback(True)
+
+            if key in (ord("n"), ord("N")):
+                record_feedback(False)
+
+            if key in (ord("o"), ord("O"), ord("g"), ord("G")):
+                if landmarks is not None:
+                    calibrate("open" if key in (ord("o"), ord("O")) else "grasp", real_angles)
+                else:
+                    print("Calibration needs the hand to be detected.")
+
+
+def finish():
+    motors.close()
+    if camera is not None:
+        camera.release()
+
+    cv2.destroyAllWindows()
+
+    if hands is not None:
+        hands.close()
+
+    if workbook is not None:
+        workbook.close()
+
+    print()
+    print("=" * 65)
+    print("                 DATASET COMPLETE")
+    print("=" * 65)
+    print()
+
+    for object_name, statistics in object_statistics.items():
+        yes = statistics["YES"]
+        no = statistics["NO"]
+        print(f"{object_name:<20} YES: {yes:<6} NO: {no:<6} TOTAL: {yes + no}")
+
+    print()
+    print("Total samples:", sample_count)
+    print("Ideal-grasp rows (separate sheet):", ideal_count)
+    print()
+    print("Excel file:")
+    print(EXCEL_FILE)
+    print()
+    print("Dataset saved successfully.")
+    print("=" * 65)
+
+
+def main():
+    init_resources()
+    try:
+        run_collection()
+    finally:
+        finish()
+
+
+if __name__ == "__main__":
+    main()
