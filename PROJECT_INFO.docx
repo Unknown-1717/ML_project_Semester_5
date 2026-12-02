@@ -1,0 +1,150 @@
+# PROJECT INFORMATION
+
+## Project Title
+**Closed-Loop Grasp Control and Force-Based Adaptation of a Prosthetic Hand Using ROS 2**
+
+## 1. Project Description
+
+The project focuses on the development of an intelligent robotic/prosthetic hand capable of performing object-specific grasping using computer vision, machine learning and closed-loop feedback control.
+
+The system uses a camera to capture hand and object information. MediaPipe is employed for hand landmark detection and finger-angle estimation, while OpenCV performs image processing and object-outline detection.
+
+A preprocessed dataset containing successful grasp configurations is used to determine suitable target angles for different objects. These angles are converted into servo positions and transmitted to an Arduino UNO, which controls four MG996R servo motors through a PCA9685 PWM driver.
+
+The system incorporates camera-based visual feedback to compare the actual finger positions with the desired grasp configuration and generate corrective motor commands.
+
+The current prototype serves as a foundation for future integration of force-sensitive feedback and ROS 2-based robotic control.
+
+## 2. Project Objectives
+
+- Develop a vision-based hand tracking system using MediaPipe.
+- Estimate finger bending angles from detected hand landmarks.
+- Develop an object-specific grasp configuration system using recorded grasp data.
+- Preprocess successful grasp samples to extract representative finger angles.
+- Implement servo motor control using Arduino UNO and PCA9685.
+- Develop closed-loop visual feedback for finger-position correction.
+- Evaluate grasp configurations using object-outline detection and geometric checks.
+- Establish a foundation for force-based adaptive grasping and ROS 2 integration.
+
+## 3. Hardware Requirements
+
+| Component | Quantity | Purpose |
+|---|---:|---|
+| Robotic hand structure | 1 | Mechanical hand mechanism |
+| MG996R servo motors | 4 | Finger actuation |
+| Arduino UNO | 1 | Motor command processing |
+| PCA9685 PWM driver | 1 | Servo signal generation |
+| Camera | 1 | Visual input and feedback |
+| Buck converter | 1 | Regulated power supply |
+| External 5 V power supply | 1 | Servo motor power |
+| Connecting wires | As required | Electrical connections |
+
+The four servo motors operate the index, middle, ring and pinky fingers. The thumb is currently tracked by the vision system but is not motor-controlled.
+
+## 4. Software Requirements
+
+- Python
+- OpenCV
+- MediaPipe
+- NumPy
+- Pandas
+- Scikit-learn
+- PySerial
+- Arduino IDE
+- PCA9685 servo-control library
+
+ROS 2 is part of the intended system architecture and future integration work.
+
+## 5. Machine Learning and Computer Vision
+
+### MediaPipe Hands
+Used for real-time hand detection and tracking. It identifies 21 hand landmarks, which are used to estimate finger angles.
+
+### Random Forest Classifier
+The original advanced grasp-analysis implementation includes a Random Forest model for predicting grasp success using grasp-related features. Its integration into the current execution workflow remains to be verified.
+
+### OpenCV
+Used for image processing, object-outline detection and geometric grasp evaluation.
+
+### Statistical Grasp Configuration Extraction
+Successful grasp samples are grouped by object type, and median finger angles are calculated to generate object-specific target configurations.
+
+## 6. Dataset Information
+
+The project uses an Excel-based dataset containing recorded grasp configurations.
+
+The dataset includes:
+- Object type
+- Grasp success status
+- Finger angles
+- Distances between adjacent fingertips
+- Wrist coordinates
+- Handedness
+
+The dataset is cleaned and preprocessed by removing incomplete and unsuccessful samples, converting angle measurements into numeric values and validating the angle range.
+
+Median angles are calculated for the four motor-controlled fingers for each object.
+
+**Dataset file:** `object_angle_dataset.xlsx`
+
+## 7. System Working Principle
+
+1. The camera captures live video of the hand and object.
+2. MediaPipe detects hand landmarks and estimates finger angles.
+3. The user enters the object name.
+4. The program retrieves the corresponding target grasp configuration from the preprocessed dataset.
+5. Target finger angles are converted into servo positions.
+6. Python transmits motor commands to the Arduino UNO through serial communication.
+7. The Arduino controls the PCA9685, which drives the servo motors.
+8. Camera feedback measures the actual finger positions.
+9. The system compares actual and target angles and applies corrective movements when required.
+10. OpenCV-based geometric checks evaluate the grasp configuration.
+
+## 8. Control and Communication
+
+Python communicates with Arduino UNO through serial communication using the following command structure:
+
+`MOVE,<finger>,<angle>`
+
+The Arduino returns acknowledgement and completion messages:
+
+- `ACK` – Command received.
+- `DONE` – Motor movement completed.
+
+The four servo motors are operated sequentially to reduce simultaneous power demand.
+
+## 9. Expected Outcomes
+
+- Real-time hand landmark detection.
+- Object-specific grasp configuration selection.
+- Controlled movement of four robotic fingers.
+- Camera-based measurement of actual finger positions.
+- Automatic correction of finger-position errors.
+- Visual evaluation of grasp configurations.
+
+## 10. Current Project Scope and Limitations
+
+The current prototype focuses on vision-based grasp configuration selection and closed-loop finger-position control.
+
+The system currently:
+- Controls four fingers, excluding the thumb.
+- Uses manual object-name input.
+- Uses median-based target-angle extraction from successful grasp samples.
+- Uses camera-based visual feedback rather than force feedback.
+- Does not yet implement force-sensitive grasp adaptation.
+- Does not yet implement the complete ROS 2 architecture.
+
+## 11. Future Scope
+
+- Integration of FSR sensors for force measurement.
+- Force-based adaptive grasp control.
+- Automatic object classification.
+- Integration of ROS 2 communication architecture.
+- Gazebo-based simulation and testing.
+- Improved grasp prediction using larger datasets.
+- Extension of motor control to the thumb.
+- Improved generalisation to previously unseen objects.
+
+## 12. Project Keywords
+
+Prosthetic Hand, Robotic Manipulation, Machine Learning, MediaPipe, Computer Vision, OpenCV, Random Forest, Closed-Loop Control, Servo Motor Control, PCA9685, Arduino UNO, ROS 2, Grasp Detection.
